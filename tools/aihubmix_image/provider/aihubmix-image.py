@@ -1,43 +1,26 @@
-import requests
 from typing import Any
 
 from dify_plugin import ToolProvider
 from dify_plugin.errors.tool import ToolProviderCredentialValidationError
 
+from utils.client import AIHubMixClient, GatewayError
+
+CREDENTIAL_CHECK_PATH = "/v1/dashboard/billing/subscription"
+
 
 class AIHubMixImageProvider(ToolProvider):
-    
+
     def _validate_credentials(self, credentials: dict[str, Any]) -> None:
-        """
-        Validate AIHubMix API Key by making a simple API call
-        """
-        api_key = credentials.get("api_key")
-        if not api_key:
-            raise ToolProviderCredentialValidationError("API Key is required")
-        
         try:
-            # Test API key with a simple request to AIHubMix API
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
-            }
-            
-            # Use a simple model list endpoint to validate API key
-            response = requests.get(
-                "https://api.aihubmix.com/v1/models",
-                headers=headers,
-                timeout=10
-            )
-            
-            if response.status_code == 401:
-                raise ToolProviderCredentialValidationError("Invalid API Key")
-            elif response.status_code != 200:
-                raise ToolProviderCredentialValidationError(f"API validation failed: {response.status_code}")
-                
-        except requests.exceptions.RequestException as e:
-            raise ToolProviderCredentialValidationError(f"Network error during validation: {str(e)}")
-        except Exception as e:
-            raise ToolProviderCredentialValidationError(f"Validation error: {str(e)}")
+            client = AIHubMixClient(credentials)
+            # Both model-list routes are public -- they answer 200 for any key, valid or not --
+            # so validating against them would accept a typo'd key. The billing route is the
+            # cheapest one that actually checks the key (401 with a bad one).
+            client.get_json(CREDENTIAL_CHECK_PATH, timeout=10)
+        except GatewayError as exc:
+            if exc.status in (401, 403):
+                raise ToolProviderCredentialValidationError("Invalid API Key") from exc
+            raise ToolProviderCredentialValidationError(str(exc)) from exc
 
     #########################################################################################
     # OAuth support can be implemented by uncommenting the following functions.

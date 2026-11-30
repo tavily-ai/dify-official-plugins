@@ -24,9 +24,17 @@ from dify_plugin.interfaces.agent import (
     AgentStrategy,
     ToolEntity,
 )
-from output_parser.cot_output_parser import ReactChunk, ReactState, CotAgentOutputParser
+from output_parser.cot_output_parser import (
+    CotAgentOutputParser,
+    ReactChunk,
+    ReactState,
+    is_final_action,
+)
 from prompt.template import REACT_PROMPT_TEMPLATES
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from strategies.tool_allowlist import coerce_allowed_tools, filter_allowed_tools
+from strategies.tool_response import should_forward_file_message
 
 class LogMetadata:
     """Metadata keys for logging"""
@@ -52,8 +60,14 @@ class ReActParams(BaseModel):
     instruction: str
     model: AgentModelConfig
     tools: list[ToolEntity] | None
+    allowed_tools: list[str] | None = None
     maximum_iterations: int = 3
     context: list[ContextItem] | None = None
+
+    @field_validator("allowed_tools", mode="before")
+    @classmethod
+    def normalize_allowed_tools(cls, value: Any) -> list[str] | None:
+        return coerce_allowed_tools(value)
 
 
 class AgentPromptEntity(BaseModel):
@@ -121,6 +135,7 @@ class ReActAgentStrategy(AgentStrategy):
         run_agent_state = True
         llm_usage: dict[str, Optional[LLMUsage]] = {"usage": None}
         final_answer = ""
+        final_answer_already_streamed = False  # True when final_answer = thought (no action), already sent as THINKING
         prompt_messages: list[PromptMessage] = []
 
         # Init model
@@ -140,7 +155,7 @@ class ReActAgentStrategy(AgentStrategy):
         self.history_prompt_messages = model.history_prompt_messages
 
         # convert tools into ModelRuntime Tool format
-        tools = react_params.tools
+        tools = filter_allowed_tools(react_params.tools, react_params.allowed_tools)
         tool_instances = {tool.identity.name: tool for tool in tools} if tools else {}
         react_params.model.completion_params = (
             react_params.model.completion_params or {}
@@ -162,6 +177,9 @@ class ReActAgentStrategy(AgentStrategy):
             )
             yield round_log
             message_file_ids: list[str] = []
+            # True when the model emitted a JSON blob in this round that could
+            # not be parsed as a valid Action (issue #3699).
+            round_parse_failed = False
 
             # recalc llm max tokens
             prompt_messages = self._organize_prompt_messages(
@@ -207,29 +225,22 @@ class ReActAgentStrategy(AgentStrategy):
             for react_chunk in react_chunks:
                 if isinstance(react_chunk, AgentScratchpadUnit.Action):
                     action = react_chunk
-                    # detect action
                     assert scratchpad.agent_response is not None
                     scratchpad.agent_response += json.dumps(react_chunk.model_dump())
-
                     scratchpad.action_str = json.dumps(react_chunk.model_dump())
                     scratchpad.action = action
                 else:
                     assert isinstance(react_chunk, ReactChunk)
-                    chunk_state = react_chunk.state
                     chunk = react_chunk.content
-                    yield self.create_text_message(chunk)
-                    if chunk_state == ReactState.ANSWER:
+                    scratchpad.agent_response = (scratchpad.agent_response or "") + chunk
+                    if react_chunk.parse_failed:
+                        round_parse_failed = True
+                    if react_chunk.state == ReactState.ANSWER and not scratchpad.action:
                         final_answer += chunk
-                    elif chunk_state == ReactState.THINKING:
-                        scratchpad.agent_response = scratchpad.agent_response or ""
-                        scratchpad.thought = scratchpad.thought or ""
-                        scratchpad.agent_response += chunk
-                        scratchpad.thought += chunk
-            scratchpad.thought = (
-                scratchpad.thought.strip()
-                if scratchpad.thought
-                else "I am thinking about how to help you"
-            )
+                        yield self.create_text_message(chunk)
+                    elif not scratchpad.action:
+                        scratchpad.thought = (scratchpad.thought or "") + chunk
+            scratchpad.thought = (scratchpad.thought or "").strip()
             agent_scratchpad.append(scratchpad)
 
             # get llm usage
@@ -265,9 +276,35 @@ class ReActAgentStrategy(AgentStrategy):
                 },
             )
             if not scratchpad.action:
-                final_answer = scratchpad.thought
+                if final_answer:
+                    final_answer_already_streamed = True
+                else:
+                    final_answer = scratchpad.thought
+                    final_answer_already_streamed = False
+                    if round_parse_failed:
+                        # The model attempted structured output that could not
+                        # be parsed as an Action or FinalAnswer (e.g. an
+                        # unexpected JSON wrapper). Surface the failure in the
+                        # agent log instead of ending the round silently; the
+                        # thought is kept as the final answer for backward
+                        # compatibility.
+                        yield self.create_log_message(
+                            label="Action parse failed",
+                            data={
+                                "error": (
+                                    "Model output did not contain a valid "
+                                    "Action or FinalAnswer, so no tool was "
+                                    "invoked and the round ended early. The "
+                                    "thought was used as the final answer."
+                                ),
+                                # parser-normalized model output, truncated
+                                "model_output": (scratchpad.agent_response or "")[:500],
+                            },
+                            parent=round_log,
+                            status=ToolInvokeMessage.LogMessage.LogStatus.ERROR,
+                        )
             else:
-                if scratchpad.action.action_name.lower() == "final answer":
+                if is_final_action(scratchpad.action.action_name):
                     try:
                         if isinstance(scratchpad.action.action_input, dict):
                             final_answer = json.dumps(scratchpad.action.action_input)
@@ -355,6 +392,7 @@ class ReActAgentStrategy(AgentStrategy):
                             tool_invoke_response,
                             tool_invoke_parameters,
                             additional_messages,
+                            tool_error,
                         ) = self._handle_invoke_action(
                             action=scratchpad.action,
                             tool_instances=tool_instances,
@@ -367,6 +405,10 @@ class ReActAgentStrategy(AgentStrategy):
                         yield from additional_messages
                         yield self.finish_log_message(
                             log=tool_call_log,
+                            status=ToolInvokeMessage.LogMessage.LogStatus.ERROR
+                            if tool_error
+                            else ToolInvokeMessage.LogMessage.LogStatus.SUCCESS,
+                            error=tool_error,
                             data={
                                 "tool_name": tool_name,
                                 "tool_call_args": tool_invoke_parameters,
@@ -419,7 +461,8 @@ class ReActAgentStrategy(AgentStrategy):
             )
             iteration_step += 1
 
-        # yield self.create_text_message(final_answer)
+        if not final_answer_already_streamed and final_answer:
+            yield self.create_text_message(final_answer)
 
         # If context is a list of dict, create retriever resource message
         if isinstance(react_params.context, list):
@@ -490,7 +533,7 @@ class ReActAgentStrategy(AgentStrategy):
         else:
             assistant_message = AssistantPromptMessage(content="")
             for unit in agent_scratchpad:
-                if unit.is_final():
+                if unit.action is not None and is_final_action(unit.action.action_name):
                     assert isinstance(assistant_message.content, str)
                     assistant_message.content += f"Final Answer: {unit.agent_response}"
                 else:
@@ -531,14 +574,15 @@ class ReActAgentStrategy(AgentStrategy):
         action: AgentScratchpadUnit.Action,
         tool_instances: Mapping[str, ToolEntity],
         message_file_ids: list[str],
-    ) -> tuple[str, dict[str, Any] | str, list[ToolInvokeMessage]]:
+    ) -> tuple[str, dict[str, Any] | str, list[ToolInvokeMessage], str | None]:
         """
         handle invoke action
         :param action: action
         :param tool_instances: tool instances
         :param message_file_ids: message file ids
         :param trace_manager: trace manager
-        :return: observation, meta
+        :return: observation, tool invoke parameters, additional messages,
+            and an error message if the tool call failed (otherwise None)
         """
         # action is tool call, invoke tool
         tool_call_name = action.action_name
@@ -547,7 +591,7 @@ class ReActAgentStrategy(AgentStrategy):
 
         if not tool_instance:
             answer = f"there is not a tool named {tool_call_name}"
-            return answer, tool_call_args, []
+            return answer, tool_call_args, [], answer
 
         if isinstance(tool_call_args, str):
             try:
@@ -564,8 +608,9 @@ class ReActAgentStrategy(AgentStrategy):
         tool_call_args = cast(dict[str, Any], tool_call_args)
         tool_invoke_parameters = {**tool_instance.runtime_parameters, **tool_call_args}
         try:
+            provider_type = ToolProviderType(tool_instance.provider_type)
             tool_invoke_responses = self.session.tool.invoke(
-                provider_type=ToolProviderType(tool_instance.provider_type),
+                provider_type=provider_type,
                 provider=tool_instance.identity.provider,
                 tool_name=tool_instance.identity.name,
                 parameters=tool_invoke_parameters,
@@ -580,6 +625,8 @@ class ReActAgentStrategy(AgentStrategy):
                         f"result link: {cast(ToolInvokeMessage.TextMessage, response.message).text}."
                         + " please tell user to check it."
                     )
+                    if should_forward_file_message(response):
+                        additional_messages.append(response)
                 elif response.type in {
                     ToolInvokeMessage.MessageType.IMAGE_LINK,
                     ToolInvokeMessage.MessageType.IMAGE,
@@ -596,14 +643,25 @@ class ReActAgentStrategy(AgentStrategy):
                         + "Please inform the user that the image has been created successfully."
                     )
                 elif response.type == ToolInvokeMessage.MessageType.JSON:
+                    json_message = cast(
+                        ToolInvokeMessage.JsonMessage, response.message
+                    )
+                    if (
+                        provider_type == ToolProviderType.WORKFLOW
+                        or getattr(json_message, "suppress_output", False)
+                    ):
+                        continue
                     text = json.dumps(
-                        cast(
-                            ToolInvokeMessage.JsonMessage, response.message
-                        ).json_object,
+                        json_message.json_object,
                         ensure_ascii=False,
                     )
                     result += f"tool response: {text}."
+                elif response.type == ToolInvokeMessage.MessageType.VARIABLE:
+                    continue
                 elif response.type == ToolInvokeMessage.MessageType.BLOB:
+                    result += "Generated file with ... "
+                    additional_messages.append(response)
+                elif response.type == ToolInvokeMessage.MessageType.FILE:
                     result += "Generated file with ... "
                     additional_messages.append(response)
                 else:
@@ -611,8 +669,9 @@ class ReActAgentStrategy(AgentStrategy):
         except Exception as e:
             result = f"tool invoke error: {e!s}"
             additional_messages = []
+            return result, tool_invoke_parameters, additional_messages, result
 
-        return result, tool_invoke_parameters, additional_messages
+        return result, tool_invoke_parameters, additional_messages, None
 
     def _convert_dict_to_action(self, action: dict) -> AgentScratchpadUnit.Action:
         """
@@ -630,7 +689,7 @@ class ReActAgentStrategy(AgentStrategy):
         """
         message = ""
         for scratchpad in agent_scratchpad:
-            if scratchpad.is_final():
+            if scratchpad.action is not None and is_final_action(scratchpad.action.action_name):
                 message += f"Final Answer: {scratchpad.agent_response}"
             else:
                 message += f"Thought: {scratchpad.thought}\n\n"

@@ -190,7 +190,7 @@ class BedrockRerankModel(RerankModel):
                 # Create custom model entity based on inference profile
                 return AIModelEntity(
                     model=model,
-                    label=I18nObject(en_US=model),
+                    label=I18nObject(en_us=model),
                     model_type=ModelType.RERANK,
                     features=[],
                     fetch_from=FetchFrom.CUSTOMIZABLE_MODEL,
@@ -209,7 +209,7 @@ class BedrockRerankModel(RerankModel):
                 # Use the user-provided model name exactly as entered
                 return AIModelEntity(
                     model=model,
-                    label=I18nObject(en_US=model),
+                    label=I18nObject(en_us=model),
                     model_type=ModelType.RERANK,
                     features=[],
                     fetch_from=FetchFrom.CUSTOMIZABLE_MODEL,
@@ -224,31 +224,6 @@ class BedrockRerankModel(RerankModel):
             return None
     
     
-    def validate_credentials(self, model: str, credentials: dict) -> None:
-        """
-        Validate model credentials
-
-        :param model: model name
-        :param credentials: model credentials
-        :return:
-        """
-        try:
-            # Check if this is an inference profile based custom model
-            inference_profile_id = credentials.get("inference_profile_id")
-            if inference_profile_id:
-                # Validate inference profile directly
-                validate_inference_profile(inference_profile_id, credentials)
-                logger.info(f"Successfully validated inference profile: {inference_profile_id}")
-                return
-            
-            # Traditional model validation - check if we can get bedrock client
-            bedrock_runtime = get_bedrock_client("bedrock-agent-runtime", credentials)
-            # Just getting the client validates the credentials
-            logger.info(f"Successfully validated model: {model}")
-        except Exception as ex:
-            raise CredentialsValidateFailedError(str(ex))
-    
-
     def validate_credentials(self, model: str, credentials: dict) -> None:
         """
         Validate model credentials

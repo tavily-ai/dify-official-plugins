@@ -1,13 +1,17 @@
 from collections.abc import Generator
 from typing import Any
 
+from provider.client import create_client
+
 from dify_plugin import Tool
 from dify_plugin.entities.tool import ToolInvokeMessage
 
 try:
-    from simple_salesforce import Salesforce, SalesforceAuthenticationFailed
+    from simple_salesforce import SalesforceAuthenticationFailed
 except ImportError:
-    raise ImportError("Please install simple-salesforce: pip install simple-salesforce~=0.1.45")
+    raise ImportError(
+        "simple-salesforce is declared in pyproject.toml. Run `uv sync` in the plugin directory."
+    )
 
 
 class CreateCaseTool(Tool):
@@ -34,24 +38,9 @@ class CreateCaseTool(Tool):
             return
         
         try:
-            # Get credentials
-            username = self.runtime.credentials.get("username")
-            password = self.runtime.credentials.get("password")
-            security_token = self.runtime.credentials.get("security_token")
-            domain = self.runtime.credentials.get("domain")
-            
-            if not username or not password or not security_token:
-                yield self.create_text_message("Salesforce credentials are not properly configured.")
-                return
-            
             # Connect to Salesforce
             try:
-                sf = Salesforce(
-                    username=username,
-                    password=password,
-                    security_token=security_token,
-                    domain=domain if domain else None
-                )
+                sf = create_client(self.runtime.credentials)
             except SalesforceAuthenticationFailed as e:
                 yield self.create_text_message(f"Authentication failed: {str(e)}")
                 return
@@ -130,4 +119,3 @@ class CreateCaseTool(Tool):
         except Exception as e:
             yield self.create_text_message(f"Unexpected error: {str(e)}")
             return
-

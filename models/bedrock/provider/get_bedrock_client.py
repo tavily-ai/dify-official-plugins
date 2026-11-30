@@ -20,8 +20,11 @@ def get_bedrock_client(service_name: str, credentials: Mapping[str, str]):
     if bedrock_endpoint_url and bedrock_proxy_url:
         raise InvokeBadRequestError("Cannot use both bedrock_endpoint_url and bedrock_proxy_url at the same time. Please choose one or none.")
 
-    # Initialize client config with region
-    client_config = Config(region_name=region_name)
+    # Runtime inference can take longer than botocore's 60-second read timeout.
+    if service_name == 'bedrock-runtime':
+        client_config = Config(region_name=region_name, read_timeout=3600)
+    else:
+        client_config = Config(region_name=region_name)
 
     # Configure proxy if provided
     if bedrock_proxy_url:
@@ -66,6 +69,15 @@ def get_bedrock_client(service_name: str, credentials: Mapping[str, str]):
     else: # auth_method == "IAM_Role"
         if 'AWS_BEARER_TOKEN_BEDROCK' in os.environ:
             os.environ.pop('AWS_BEARER_TOKEN_BEDROCK')
+
+    if auth_method == "IAM_Role":
+        # Build the client from a fresh boto3.Session so disk-refreshed
+        # credentials (saml2aws login, aws sso login, etc.) are picked up
+        # on every invocation. boto3's default session caches credentials
+        # in-process, which would otherwise keep a stale ExpiredTokenException
+        # in flight until the plugin process restarts.
+        session = boto3.Session()
+        return session.client(**client_kwargs)
 
     client = boto3.client(**client_kwargs)
     return client

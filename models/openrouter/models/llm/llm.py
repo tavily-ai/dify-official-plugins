@@ -6,14 +6,28 @@ from typing import Optional, Union, Any
 
 import requests
 from dify_plugin import OAICompatLargeLanguageModel
-from dify_plugin.entities.model import AIModelEntity, ModelFeature
-from dify_plugin.entities.model.llm import LLMResult, LLMResultChunk, LLMResultChunkDelta, LLMMode
+from dify_plugin.entities.model import (
+    AIModelEntity,
+    FetchFrom,
+    I18nObject,
+    ModelFeature,
+    ParameterRule,
+    ParameterType,
+)
+from dify_plugin.entities.model.llm import (
+    LLMResult,
+    LLMResultChunk,
+    LLMResultChunkDelta,
+    LLMMode,
+)
 from dify_plugin.entities.model.message import (
     PromptMessage,
     PromptMessageTool,
     UserPromptMessage,
     TextPromptMessageContent,
     ImagePromptMessageContent,
+    DocumentPromptMessageContent,
+    MultiModalPromptMessageContent,
     PromptMessageContentType,
     AssistantPromptMessage,
     PromptMessageContent,
@@ -21,6 +35,8 @@ from dify_plugin.entities.model.message import (
 from dify_plugin.errors.model import InvokeError
 from dify_plugin.interfaces.model.openai_compatible.llm import _increase_tool_call
 from pydantic import TypeAdapter, ValidationError
+
+from models._endpoint_utils import normalize_endpoint_url
 
 IMAGE_GENERATION_MODELS = {
     "google/gemini-2.5-flash-image-preview",
@@ -30,60 +46,62 @@ IMAGE_GENERATION_MODELS = {
 
 class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
     def _update_credential(self, model: str, credentials: dict):
-        credentials["endpoint_url"] = "https://openrouter.ai/api/v1"
+        credentials["endpoint_url"] = normalize_endpoint_url(credentials)
         credentials["mode"] = self.get_model_mode(model).value
         schema = self.get_model_schema(model, credentials)
-        if schema and {ModelFeature.TOOL_CALL, ModelFeature.MULTI_TOOL_CALL}.intersection(
-            schema.features or []
-        ):
+        if schema and {
+            ModelFeature.TOOL_CALL,
+            ModelFeature.MULTI_TOOL_CALL,
+        }.intersection(schema.features or []):
             credentials["function_calling_type"] = "tool_call"
 
         # Add OpenRouter specific headers for rankings on openrouter.ai
-        credentials["extra_headers"] = {"HTTP-Referer": "https://dify.ai/", "X-Title": "Dify"}
+        credentials["extra_headers"] = {
+            "HTTP-Referer": "https://dify.ai/",
+            "X-Title": "Dify",
+        }
 
-    def _convert_files_to_text(self, messages: list[PromptMessage]) -> list[PromptMessage]:
-        """
-        Convert any file content in messages to text descriptions to avoid validation issues
-        """
-        converted_messages = []
+    @staticmethod
+    def _file_description(content: MultiModalPromptMessageContent) -> str:
+        if isinstance(content, ImagePromptMessageContent):
+            label = "Image file"
+        elif isinstance(content, DocumentPromptMessageContent):
+            label = "Document file"
+        else:
+            return f"[File uploaded]: {content.url}"
+        return f"[{label} uploaded]: {content.url}" if content.url else f"[{label} uploaded]"
 
-        for message in messages:
-            if isinstance(message, UserPromptMessage) and isinstance(message.content, list):
-                # Process multimodal content
-                text_parts = []
-                for content in message.content:
-                    if isinstance(content, TextPromptMessageContent):
-                        text_parts.append(content.data)
-                    elif isinstance(content, ImagePromptMessageContent):
-                        # Convert image to text description
-                        if hasattr(content, "url") and content.url:
-                            text_parts.append(f"[Image file uploaded]: {content.url}")
-                        else:
-                            text_parts.append("[Image file uploaded]")
-                    elif (
-                        hasattr(content, "type")
-                        and content.type == PromptMessageContentType.DOCUMENT
-                    ):
-                        # Handle document files like PDF
-                        if hasattr(content, "url") and content.url:
-                            text_parts.append(f"[Document file uploaded]: {content.url}")
-                        else:
-                            text_parts.append("[Document file uploaded]")
-                    else:
-                        # Handle any other content types
-                        if hasattr(content, "url"):
-                            text_parts.append(f"[File uploaded]: {content.url}")
-                        else:
-                            text_parts.append(str(content))
+    def _prepare_media(
+        self, messages: list[PromptMessage], *, vision: bool, video: bool
+    ) -> list[PromptMessage]:
+        """Keep supported media structured and describe other files as text."""
+        if vision and video:
+            return messages
+        prepared = messages
+        for index, message in enumerate(messages):
+            if not isinstance(message, UserPromptMessage) or not isinstance(message.content, list):
+                continue
 
-                # Create new text-only message
-                converted_message = UserPromptMessage(content=" ".join(text_parts))
-                converted_messages.append(converted_message)
+            parts = []
+            for part in message.content:
+                supported = video if part.type == PromptMessageContentType.VIDEO else vision
+                if isinstance(part, TextPromptMessageContent) or supported:
+                    parts.append(part)
+                else:
+                    parts.append(TextPromptMessageContent(data=self._file_description(part)))
+
+            if not vision and all(isinstance(part, TextPromptMessageContent) for part in parts):
+                # Keep the plain string expected by text-only endpoints.
+                content = " ".join(part.data for part in parts)
+            elif parts != message.content:
+                content = parts
             else:
-                # Keep non-multimodal messages as is
-                converted_messages.append(message)
+                continue
 
-        return converted_messages
+            if prepared is messages:
+                prepared = messages.copy()
+            prepared[index] = message.model_copy(update={"content": content})
+        return prepared
 
     @staticmethod
     def _set_reasoning_params(model_parameters: dict):
@@ -94,13 +112,13 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         parameters, which are removed from the dictionary.
 
         https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#controlling-reasoning-tokens
-        ```date: 2025-11-26
+        ```date: 2026-08-14
         {
           "model": "your-model",
           "messages": [],
           "reasoning": {
             // One of the following (not both):
-            "effort": "high", // Can be "high", "medium", "low", "minimal" or "none" (OpenAI-style)
+            "effort": "high", // Can be "max", "xhigh", "high", "medium", "low", "minimal" or "none" (OpenAI-style)
             "max_tokens": 2000, // Specific token limit (Anthropic-style)
 
             // Optional: Default is false. All models support this.
@@ -117,7 +135,9 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         reasoning_budget = model_parameters.pop("reasoning_budget", None)
         enable_thinking = model_parameters.pop("enable_thinking", None)
         reasoning_effort = model_parameters.pop("reasoning_effort", None)
-        exclude_reasoning_tokens = model_parameters.pop("exclude_reasoning_tokens", None)
+        exclude_reasoning_tokens = model_parameters.pop(
+            "exclude_reasoning_tokens", None
+        )
 
         if isinstance(enable_thinking, bool):
             reasoning_params["enabled"] = enable_thinking
@@ -130,7 +150,7 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         if isinstance(reasoning_budget, int):
             reasoning_params["max_tokens"] = reasoning_budget
 
-        if reasoning_effort in ["high", "medium", "low", "minimal", "none"]:
+        if reasoning_effort in ["max", "xhigh", "high", "medium", "low", "minimal", "none"]:
             reasoning_params["effort"] = reasoning_effort
 
         if reasoning_params:
@@ -151,14 +171,35 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
             model_parameters["verbosity"] = verbosity
 
     @staticmethod
+    def _set_service_tier_params(model_parameters: dict):
+        """Sets the service_tier parameter for the OpenRouter API.
+
+        This method modifies the model_parameters dictionary in-place. 'flex' asks OpenRouter
+        to try the model's flex endpoints first; 'auto' (the default) and any other value
+        leave the parameter out so routing stays unchanged.
+        See: https://openrouter.ai/docs/guides/features/service-tiers
+
+        :param model_parameters: The dictionary of model parameters.
+        """
+        service_tier = model_parameters.pop("service_tier", None)
+        if service_tier == "flex":
+            model_parameters["service_tier"] = service_tier
+
+    @staticmethod
     def _set_json_schema_params(model_parameters: dict):
         response_format = model_parameters.get("response_format")
         if response_format and response_format == "json_schema":
             json_schema_str = model_parameters.get("json_schema")
             if json_schema_str:
                 json_schema = json.loads(json_schema_str)
-                schema = json_schema.get("schema") if "schema" in json_schema else json_schema
-                model_parameters["json_schema"] = json.dumps({"name": "output", "schema": schema})
+                schema = (
+                    json_schema.get("schema")
+                    if "schema" in json_schema
+                    else json_schema
+                )
+                model_parameters["json_schema"] = json.dumps(
+                    {"name": "output", "schema": schema}
+                )
 
     def _invoke(
         self,
@@ -173,10 +214,18 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
     ) -> Union[LLMResult, Generator]:
         self._update_credential(model, credentials)
 
-        # Only convert file content to text descriptions for models that don't support vision
         model_schema = self.get_model_schema(model, credentials)
-        if not (model_schema and ModelFeature.VISION in (model_schema.features or [])):
-            prompt_messages = self._convert_files_to_text(prompt_messages)
+        features = getattr(model_schema, "features", None) or []
+        vision = ModelFeature.VISION in features
+        # Catalog models and older custom configurations used the vision switch for all media.
+        video = vision
+        if (
+            model_schema
+            and model_schema.fetch_from == FetchFrom.CUSTOMIZABLE_MODEL
+            and "video_support" in credentials
+        ):
+            video = ModelFeature.VIDEO in features
+        prompt_messages = self._prepare_media(prompt_messages, vision=vision, video=video)
 
         if model in IMAGE_GENERATION_MODELS:
             model_parameters["modalities"] = ["image", "text"]
@@ -184,8 +233,24 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
             self._set_reasoning_params(model_parameters)
             self._set_verbosity_params(model_parameters)
             self._set_json_schema_params(model_parameters)
+            self._set_service_tier_params(model_parameters)
+
+        # Allow data collection by default so that all available providers can serve requests.
+        # Without this, models whose only providers require data collection would return a 404
+        # ("No endpoints available matching your guardrail restrictions and data policy").
+        provider_parameters = model_parameters.setdefault("provider", {})
+        if isinstance(provider_parameters, dict):
+            provider_parameters.setdefault("data_collection", "allow")
+
         return self._generate(
-            model, credentials, prompt_messages, model_parameters, tools, stop, stream, user
+            model,
+            credentials,
+            prompt_messages,
+            model_parameters,
+            tools,
+            stop,
+            stream,
+            user,
         )
 
     def validate_credentials(self, model: str, credentials: dict) -> None:
@@ -205,7 +270,14 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
     ) -> Union[LLMResult, Generator]:
         self._update_credential(model, credentials)
         return super()._generate(
-            model, credentials, prompt_messages, model_parameters, tools, stop, stream, user
+            model,
+            credentials,
+            prompt_messages,
+            model_parameters,
+            tools,
+            stop,
+            stream,
+            user,
         )
 
     def _wrap_thinking_by_reasoning_content(
@@ -246,7 +318,14 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         user: Optional[str] = None,
     ) -> Generator:
         resp = super()._generate(
-            model, credentials, prompt_messages, model_parameters, tools, stop, False, user
+            model,
+            credentials,
+            prompt_messages,
+            model_parameters,
+            tools,
+            stop,
+            False,
+            user,
         )
         yield LLMResultChunk(
             model=model,
@@ -264,8 +343,73 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
             ),
         )
 
-    def get_customizable_model_schema(self, model: str, credentials: dict) -> AIModelEntity:
-        return super().get_customizable_model_schema(model, credentials)
+    def get_customizable_model_schema(
+        self, model: str, credentials: dict
+    ) -> AIModelEntity:
+        entity = super().get_customizable_model_schema(model, credentials)
+        entity.parameter_rules.append(
+            ParameterRule(
+                name="service_tier",
+                label=I18nObject(en_us="Service Tier", zh_hans="服务层级"),
+                help=I18nObject(
+                    en_us=(
+                        "auto uses default routing. flex tries flex endpoints first "
+                        "(lower price, can be slower) and only falls back to endpoints "
+                        "priced at or below them, otherwise it returns a capacity error. "
+                        "Without a flex endpoint the request routes normally. "
+                        "Costs shown in Dify use standard prices."
+                    ),
+                    zh_hans=(
+                        "auto 使用默认路由。flex 优先使用 flex 端点（价格更低，可能更慢），"
+                        "只会回退到价格不高于 flex 的端点，否则返回容量错误。"
+                        "没有 flex 端点时按默认方式路由。Dify 中显示的费用按标准价格计算。"
+                    ),
+                ),
+                type=ParameterType.STRING,
+                options=["auto", "flex"],
+                default="auto",
+                required=False,
+            )
+        )
+
+        if credentials.get("reasoning_support") != "support":
+            return entity
+
+        features = [*(entity.features or []), ModelFeature.AGENT_THOUGHT]
+        entity.features = list(dict.fromkeys(features))
+        entity.parameter_rules.extend(
+            [
+                ParameterRule(
+                    name="reasoning_effort",
+                    label=I18nObject(en_us="Reasoning Effort", zh_hans="推理程度"),
+                    help=I18nObject(
+                        en_us="Controls how much effort the model spends on reasoning.",
+                        zh_hans="控制模型用于推理的工作量。",
+                    ),
+                    type=ParameterType.STRING,
+                    options=["low", "medium", "high"],
+                    required=False,
+                ),
+                ParameterRule(
+                    name="exclude_reasoning_tokens",
+                    label=I18nObject(
+                        en_us="Hide the thought process", zh_hans="隐藏思考过程"
+                    ),
+                    help=I18nObject(
+                        en_us=(
+                            "Lets the model reason internally without returning "
+                            "reasoning tokens in its response."
+                        ),
+                        zh_hans="允许模型在内部推理，但不在响应中返回推理 token。",
+                    ),
+                    type=ParameterType.BOOLEAN,
+                    default=True,
+                    required=False,
+                ),
+            ]
+        )
+
+        return entity
 
     def get_num_tokens(
         self,
@@ -277,7 +421,9 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         self._update_credential(model, credentials)
         return super().get_num_tokens(model, credentials, prompt_messages, tools)
 
-    def _parse_image_part(self, choice: dict, stream: bool) -> list[PromptMessageContent]:
+    def _parse_image_part(
+        self, choice: dict, stream: bool
+    ) -> list[PromptMessageContent]:
         contents: list[PromptMessageContent] = []
 
         if stream:
@@ -335,18 +481,26 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
             response_content = output["text"]
 
         if model not in IMAGE_GENERATION_MODELS:
-            assistant_message = AssistantPromptMessage(content=response_content, tool_calls=[])
+            assistant_message = AssistantPromptMessage(
+                content=response_content, tool_calls=[]
+            )
         else:
-            contents: list[PromptMessageContent] = [TextPromptMessageContent(data=response_content)]
+            contents: list[PromptMessageContent] = [
+                TextPromptMessageContent(data=response_content)
+            ]
             contents.extend(self._parse_image_part(output, stream=False))
 
             assistant_message = AssistantPromptMessage(content=contents, tool_calls=[])
 
         if tool_calls:
             if function_calling_type == "tool_call":
-                assistant_message.tool_calls = self._extract_response_tool_calls(tool_calls)
+                assistant_message.tool_calls = self._extract_response_tool_calls(
+                    tool_calls
+                )
             elif function_calling_type == "function_call":
-                assistant_message.tool_calls = [self._extract_response_function_call(tool_calls)]
+                assistant_message.tool_calls = [
+                    self._extract_response_function_call(tool_calls)
+                ]
 
         usage = response_json.get("usage")
         if usage:
@@ -356,16 +510,25 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
         else:
             # calculate num tokens
             assert prompt_messages[0].content is not None
-            prompt_tokens = self._num_tokens_from_string(model, prompt_messages[0].content)
+            prompt_tokens = self._num_tokens_from_string(
+                model, prompt_messages[0].content
+            )
             assert assistant_message.content is not None
-            completion_tokens = self._num_tokens_from_string(model, assistant_message.content)
+            completion_tokens = self._num_tokens_from_string(
+                model, assistant_message.content
+            )
 
         # transform usage
-        usage = self._calc_response_usage(model, credentials, prompt_tokens, completion_tokens)
+        usage = self._calc_response_usage(
+            model, credentials, prompt_tokens, completion_tokens
+        )
 
         # transform response
         result = LLMResult(
-            id=message_id, model=response_json["model"], message=assistant_message, usage=usage
+            id=message_id,
+            model=response_json["model"],
+            message=assistant_message,
+            usage=usage,
         )
 
         return result
@@ -406,7 +569,9 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
                     continue
 
                 try:
-                    chunk_json: dict = TypeAdapter(dict[str, Any]).validate_json(decoded_chunk)
+                    chunk_json: dict = TypeAdapter(dict[str, Any]).validate_json(
+                        decoded_chunk
+                    )
                 # stream ended
                 except ValidationError:
                     yield self._create_final_llm_result_chunk(
@@ -436,12 +601,16 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
 
                 if "delta" in choice:
                     delta = choice["delta"]
-                    delta_content, is_reasoning_started = self._wrap_thinking_by_reasoning_content(
-                        delta, is_reasoning_started
+                    delta_content, is_reasoning_started = (
+                        self._wrap_thinking_by_reasoning_content(
+                            delta, is_reasoning_started
+                        )
                     )
                     if model in IMAGE_GENERATION_MODELS:
                         if delta_content:
-                            delta_content = [TextPromptMessageContent(data=delta_content)]
+                            delta_content = [
+                                TextPromptMessageContent(data=delta_content)
+                            ]
                         else:
                             delta_content = []
                         delta_content.extend(
@@ -452,12 +621,14 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
 
                     if (
                         "tool_calls" in delta
-                        and credentials.get("function_calling_type", "no_call") == "tool_call"
+                        and credentials.get("function_calling_type", "no_call")
+                        == "tool_call"
                     ):
                         assistant_message_tool_calls = delta.get("tool_calls", None)
                     elif (
                         "function_call" in delta
-                        and credentials.get("function_calling_type", "no_call") == "function_call"
+                        and credentials.get("function_calling_type", "no_call")
+                        == "function_call"
                     ):
                         assistant_message_tool_calls = [
                             {
@@ -469,14 +640,18 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
 
                     # extract tool calls from response
                     if assistant_message_tool_calls:
-                        tool_calls = self._extract_response_tool_calls(assistant_message_tool_calls)
+                        tool_calls = self._extract_response_tool_calls(
+                            assistant_message_tool_calls
+                        )
                         _increase_tool_call(tool_calls, tools_calls)
 
                     if not delta_content:
                         continue
 
                     # transform assistant message to prompt message
-                    assistant_prompt_message = AssistantPromptMessage(content=delta_content)
+                    assistant_prompt_message = AssistantPromptMessage(
+                        content=delta_content
+                    )
 
                     if isinstance(delta_content, str):
                         full_assistant_content += delta_content
@@ -490,14 +665,18 @@ class OpenRouterLargeLanguageModel(OAICompatLargeLanguageModel):
                         continue
 
                     # transform assistant message to prompt message
-                    assistant_prompt_message = AssistantPromptMessage(content=choice_text)
+                    assistant_prompt_message = AssistantPromptMessage(
+                        content=choice_text
+                    )
                     full_assistant_content += choice_text
                 else:
                     continue
 
                 yield LLMResultChunk(
                     model=model,
-                    delta=LLMResultChunkDelta(index=chunk_index, message=assistant_prompt_message),
+                    delta=LLMResultChunkDelta(
+                        index=chunk_index, message=assistant_prompt_message
+                    ),
                 )
 
             chunk_index += 1

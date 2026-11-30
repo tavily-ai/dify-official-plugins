@@ -1,17 +1,18 @@
 import base64
 import io
+import re
 from collections.abc import Generator
 from typing import Any
 
 from dify_plugin import Tool
 from dify_plugin.entities.tool import ToolInvokeMessage
 from dify_plugin.file.file import File
-from openai import AzureOpenAI
+from tools._client import create_image_client
 
 
 class ImageEditTool(Tool):
     """
-    Tool to edit images using OpenAI's gpt-image-1 model.
+    Tool to edit images using an Azure OpenAI GPT Image deployment.
     It takes an input image and a prompt, and optionally a mask,
     to generate an edited version of the image.
     """
@@ -22,12 +23,7 @@ class ImageEditTool(Tool):
         """
         Invoke the image editing tool.
         """
-        client = AzureOpenAI(
-            api_key=self.runtime.credentials["azure_openai_api_key"],
-            azure_endpoint=self.runtime.credentials["azure_openai_base_url"],
-            api_version=self.runtime.credentials["azure_openai_api_version"],
-            azure_deployment=self.runtime.credentials["azure_openai_api_model_name"]
-        )
+        client, request_options = create_image_client(self.runtime.credentials)
 
         # --- Parameter Extraction and Validation ---
         prompt = tool_parameters.get("prompt")
@@ -40,8 +36,8 @@ class ImageEditTool(Tool):
             yield self.create_text_message("Error: Input image file is required.")
             return
         edit_args: dict[str, Any] = {
-            "model": "gpt-image-1",
             "prompt": prompt,
+            "model": self.runtime.credentials["azure_openai_api_model_name"],
         }
 
         # Handle single image or array of images
@@ -90,12 +86,21 @@ class ImageEditTool(Tool):
                 if "mask" in edit_args:
                     del edit_args["mask"]
 
-        # Size (optional, defaults to auto)
+        # Size (optional, defaults to 1024x1024)
         size = tool_parameters.get("size", "1024x1024")
-        if size not in {"1024x1024", "1536x1024", "1024x1536"}:
-            yield self.create_text_message("Invalid size. Choose 1024x1024, 1536x1024 or 1024x1536.")
-            return
-        edit_args["size"] = size
+        if size == "custom":
+            custom_size = tool_parameters.get("custom_size")
+            if not isinstance(custom_size, str) or not ImageEditTool._is_size_string(custom_size):
+                yield self.create_text_message(
+                    "Invalid custom_size. When size is custom, provide a WxH string such as 1024x1024 or 1536x1024."
+                )
+                return
+            edit_args["size"] = custom_size
+        else:
+            if size not in {"1024x1024", "1536x1024", "1024x1536"}:
+                yield self.create_text_message("Invalid size. Choose 1024x1024, 1536x1024, 1024x1536, or custom.")
+                return
+            edit_args["size"] = size
 
         # Quality (optional, defaults to auto)
         quality = tool_parameters.get("quality", "high")
@@ -118,7 +123,7 @@ class ImageEditTool(Tool):
 
         # --- API Call ---
         try:
-            response = client.images.edit(**edit_args)
+            response = client.images.edit(**edit_args, **request_options)
         except Exception as e:
             # Attempt to close file handles if they exist
             if isinstance(edit_args.get("image"), list):
@@ -208,3 +213,7 @@ class ImageEditTool(Tool):
         except Exception:
             # Fallback for potentially malformed strings
             return "image/png", base64.b64decode(encoded_str.split(',')[-1])  # Try decoding last part
+
+    @staticmethod
+    def _is_size_string(size: str) -> bool:
+        return bool(re.fullmatch(r"\d+x\d+", size))

@@ -31,6 +31,10 @@ class PartitionTool(Tool):
         api_url = self.runtime.credentials.get("api_url")
         server_type = self.runtime.credentials.get("server_type")
         api_key = self.runtime.credentials.get("api_key")
+        if server_type == "transform":
+            raise ToolProviderCredentialValidationError(
+                "Select Local Deployment or Unstructured Official API to use Partition"
+            )
         if not api_url:
             logger.exception("Missing api_url in credentials")
             raise ToolProviderCredentialValidationError("Please input api_url")
@@ -91,6 +95,7 @@ class PartitionTool(Tool):
                 chunking_strategy=tool_parameters.get("chunking_strategy", None),
                 max_characters=tool_parameters.get("max_characters", 500),
                 overlap=tool_parameters.get("overlap", 0),
+                split_pdf_page=False,
                 **{
                     k: v
                     for k, v in json.loads(
@@ -115,7 +120,6 @@ class PartitionTool(Tool):
                         "include_orig_elements",
                         "multipage_sections",
                         "new_after_n_chars",
-                        "overlap",
                         "overlap_all",
                         "similarity_threshold",
                     ]

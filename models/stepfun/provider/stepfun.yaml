@@ -3,25 +3,29 @@ configurate_methods:
 - predefined-model
 - customizable-model
 description:
-  en_US: Models provided by stepfun, such as step-1-8k, step-1-32k、step-1v-8k、step-1v-32k,
-    step-1-128k and step-1-256k
-  zh_Hans: 阶跃星辰提供的模型，例如 step-1-8k、step-1-32k、step-1v-8k、step-1v-32k、step-1-128k 和
-    step-1-256k。
+  en_US: Models provided by StepFun, including Step 5 Preview and StepAudio 3.
+  zh_Hans: 阶跃星辰提供的模型，包括 Step 5 Preview 和 StepAudio 3。
 extra:
   python:
     model_sources:
     - models/llm/llm.py
+    - models/tts/tts.py
+    - models/speech2text/speech2text.py
     provider_source: provider/stepfun.py
 help:
   title:
-    en_US: Get your API Key from stepfun
-    zh_Hans: 从 stepfun 获取 API Key
+    en_US: Get your API Key from StepFun
+    zh_Hans: 从阶跃星辰获取 API Key
   url:
     en_US: https://platform.stepfun.com/interface-key
 icon_large:
-  en_US: icon_l_en.png
+  en_US: icon.svg
+icon_large_dark:
+  en_US: icon-dark.svg
 icon_small:
-  en_US: icon_s_en.png
+  en_US: icon.svg
+icon_small_dark:
+  en_US: icon-dark.svg
 label:
   en_US: Stepfun
   zh_Hans: 阶跃星辰
@@ -35,6 +39,22 @@ model_credential_schema:
     required: true
     type: secret-input
     variable: api_key
+  - label:
+      en_US: Use International Endpoint
+      zh_Hans: 使用国际站端点
+    type: radio
+    required: false
+    default: 'false'
+    variable: use_international_endpoint
+    options:
+    - label:
+        en_US: 'True'
+        zh_Hans: 是
+      value: 'true'
+    - label:
+        en_US: 'False'
+        zh_Hans: 否
+      value: 'false'
   - default: '8192'
     label:
       en_US: Model context size
@@ -74,6 +94,14 @@ model_credential_schema:
       en_US: Enter your model name
       zh_Hans: 输入模型名称
 models:
+  tts:
+    position: models/tts/_position.yaml
+    predefined:
+    - models/tts/*.yaml
+  speech2text:
+    position: models/speech2text/_position.yaml
+    predefined:
+    - models/speech2text/*.yaml
   llm:
     position: models/llm/_position.yaml
     predefined:
@@ -89,5 +117,52 @@ provider_credential_schema:
     required: true
     type: secret-input
     variable: api_key
+  - label:
+      en_US: Use International Endpoint
+      zh_Hans: 使用国际站端点
+    type: radio
+    required: false
+    default: 'false'
+    variable: use_international_endpoint
+    options:
+    - label:
+        en_US: 'True'
+        zh_Hans: 是
+      value: 'true'
+    - label:
+        en_US: 'False'
+        zh_Hans: 否
+      value: 'false'
+  - label:
+      en_US: Enable request metadata
+      zh_Hans: 启用请求元数据
+    help:
+      text:
+        en_US: >-
+          Attach Dify app_id and dify_source to each StepFun request as
+          X-Dify-App-Id and X-Dify-Source headers, so usage can be
+          attributed to a specific Dify app. Routed through extra_headers
+          because the SDK's OAICompat base class does not forward
+          body-level metadata. Default is disabled.
+        zh_Hans: >-
+          将 Dify app_id 与 dify_source 作为 X-Dify-App-Id 和 X-Dify-Source
+          头附加到每次 StepFun 请求，以便按 Dify 应用归因用量。由于 SDK 的
+          OAICompat 基类不转发 body 级别的元数据，因此通过 extra_headers
+          传递。默认禁用。
+    options:
+    - label:
+        en_US: Disabled
+        zh_Hans: 禁用
+      value: disabled
+    - label:
+        en_US: Enabled
+        zh_Hans: 启用
+      value: enabled
+    required: false
+    type: select
+    variable: enable_request_metadata
+    default: disabled
 supported_model_types:
 - llm
+- tts
+- speech2text

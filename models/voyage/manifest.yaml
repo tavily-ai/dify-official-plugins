@@ -2,7 +2,8 @@ author: langgenius
 created_at: 2024-10-10T18:09:58.213005-04:00
 description:
   en_US: Voyage
-icon: icon_s_en.svg
+icon: icon.svg
+icon_dark: icon-dark.svg
 label:
   en_US: Voyage
 meta:
@@ -12,7 +13,7 @@ meta:
   runner:
     entrypoint: main
     language: python
-    version: '3.10'
+    version: '3.12'
   version: 0.0.1
 name: voyage
 plugins:
@@ -32,4 +33,4 @@ resource:
     tool:
       enabled: true
 type: plugin
-version: 0.0.6
+version: 0.0.15

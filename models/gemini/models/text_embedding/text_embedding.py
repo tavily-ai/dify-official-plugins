@@ -1,33 +1,73 @@
-"""
-FutureWarning:
-All support for the `google.generativeai` package has ended. It will no longer be receiving
-updates or bug fixes. Please switch to the `google.genai` package as soon as possible.
-"""
-
+import base64
+import binascii
+import logging
 import re
 import time
+from decimal import Decimal
 import numpy as np
 from typing import Optional, Union
 from collections.abc import Mapping
 
 from google import genai
+from google.genai import types
 from google.genai.types import EmbedContentConfig
-from google.generativeai.embedding import to_task_type
 
 from dify_plugin import TextEmbeddingModel
 from dify_plugin.entities.model import EmbeddingInputType, PriceType
-from dify_plugin.entities.model.text_embedding import EmbeddingUsage, TextEmbeddingResult
+from dify_plugin.entities.model.text_embedding import (
+    EmbeddingUsage,
+    MultiModalContent,
+    MultiModalContentType,
+    MultiModalEmbeddingResult,
+    TextEmbeddingResult,
+)
 from dify_plugin.errors.model import CredentialsValidateFailedError, InvokeError
 
 from ..common_gemini import _CommonGemini
 
-type EmbeddingTokenPair = tuple[list[float], Optional[int]]  # Embedding and number of tokens used
+logger = logging.getLogger(__name__)
+
+# Embedding and number of tokens used
+EmbeddingTokenPair = tuple[list[float], Optional[int]]
+
+EMBEDDING_2_MODELS = {"gemini-embedding-2", "gemini-embedding-2-preview"}
+
+TASK_TYPE_BY_INPUT_TYPE = {
+    EmbeddingInputType.DOCUMENT: "RETRIEVAL_DOCUMENT",
+    EmbeddingInputType.QUERY: "RETRIEVAL_QUERY",
+}
 
 
 class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
     """
     Model class for Gemini text embedding model.
     """
+
+    # ---- Gemini Embedding 2 modality-specific limits ----
+    # https://ai.google.dev/gemini-api/docs/embeddings#modality-limits
+    SUPPORTED_IMAGE_FORMATS = {"image/jpeg", "image/png"}
+    # Audio: max 80 seconds, MP3/WAV (not yet supported)
+    # Video: max 128 seconds, MP4/MOV, codecs: H264/H265/AV1/VP9 (not yet supported)
+    # Document (PDF): max 6 pages (not yet supported)
+
+    # Fallback token estimate for image content when API does not return statistics.
+    # Google's documentation indicates images are processed at ~258 tokens on average.
+    IMAGE_TOKEN_ESTIMATE = 258
+
+    @staticmethod
+    def _as_user_content(part: Union[str, types.Part]) -> types.UserContent:
+        # Each Content becomes a separate request in batchEmbedContents.
+        return types.UserContent(parts=[part])
+
+    @staticmethod
+    def _retrieval_prefix(model: str, input_type: EmbeddingInputType) -> str:
+        # Keep the preview input text compatible with existing indexes.
+        if model == "gemini-embedding-2":
+            if input_type == EmbeddingInputType.QUERY:
+                return "task: search result | query: "
+            if input_type == EmbeddingInputType.DOCUMENT:
+                return "title: none | text: "
+        return ""
 
     def _invoke(
         self,
@@ -53,8 +93,11 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         max_chunks = self._get_max_chunks(model, credentials)
 
         # splitted texts in case the chunks are bigger than the context size
+        prefix = self._retrieval_prefix(model, input_type)
         splitted_texts = [
-            self._split_texts_to_fit_model_specs(client, model, [text], context_size)
+            self._split_texts_to_fit_model_specs(
+                client, model, [text], context_size, prefix
+            )
             for text in texts
         ]
 
@@ -70,7 +113,10 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         splitted_embeddings: list[list[EmbeddingTokenPair]] = []
         for batch in batched_texts:
             embeddings_batch = self._embedding_invoke(
-                model=model, client=client, texts=[text for _, text in batch], input_type=input_type
+                model=model,
+                client=client,
+                texts=[text for _, text in batch],
+                input_type=input_type,
             )
             for i, (j, _) in enumerate(batch):
                 if j >= len(splitted_embeddings):
@@ -85,7 +131,11 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
             if len(embeddings) == 1:
                 embedding = embeddings[0]
             else:
-                average = np.average(embeddings, axis=0, weights=num_tokens)
+                # `num_tokens` may contain ``None`` when the Gemini API omits token
+                # usage for a chunk. ``np.average`` cannot use ``None`` weights, so
+                # fall back to an unweighted average in that case.
+                weights = num_tokens if all(t is not None for t in num_tokens) else None
+                average = np.average(embeddings, axis=0, weights=weights)
                 embedding = (average / np.linalg.norm(average)).tolist()
                 if np.isnan(embedding).any():
                     raise ValueError("Normalized embedding is nan please try again")
@@ -94,17 +144,28 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
             used_tokens += sum(
                 [
                     used_token or chunk_size
-                    for used_token, [_, chunk_size] in zip(num_tokens, splitted_texts[i])
+                    for used_token, [_, chunk_size] in zip(
+                        num_tokens, splitted_texts[i]
+                    )
                 ]
             )
 
         # calc usage
-        usage = self._calc_response_usage(model=model, credentials=credentials, tokens=used_tokens)
+        usage = self._calc_response_usage(
+            model=model, credentials=credentials, tokens=used_tokens
+        )
 
-        return TextEmbeddingResult(embeddings=merged_embeddings, usage=usage, model=model)
+        return TextEmbeddingResult(
+            embeddings=merged_embeddings, usage=usage, model=model
+        )
 
     def _split_texts_to_fit_model_specs(
-        self, client: genai.Client, model: str, texts: list[str], context_size: int
+        self,
+        client: genai.Client,
+        model: str,
+        texts: list[str],
+        context_size: int,
+        prefix: str = "",
     ) -> list[tuple[str, int]]:
         """
         Split text to fit model specs based on the model context size
@@ -116,30 +177,43 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         """
         splitted_text = []
         for text in texts:
-            num_tokens = self._count_tokens(client, model, text)
-            if num_tokens >= context_size:
-                cutoff = context_size
-                # split text by the closest punctuation mark or then by comma or space
+            num_tokens = self._count_tokens(client, model, prefix + text)
+            if num_tokens >= context_size and len(text) > 1:
+                # `context_size` is a token budget, not a character index. Estimate a
+                # character cutoff from the token-to-character ratio so the head is
+                # likely to fit, then clamp it to ``[1, len(text) - 1]`` so both the
+                # head and the tail are strictly shorter than ``text``. This guarantees
+                # progress and terminates the recursion even for token-dense content
+                # (e.g. CJK, code, base64) where ``len(text)`` may be <= ``context_size``.
+                cutoff = max(1, len(text) * context_size // max(1, num_tokens))
+                cutoff = min(cutoff, len(text) - 1)
+                # prefer to split on the closest punctuation mark, then comma, then
+                # whitespace, searching forward from the estimated cutoff. Never let the
+                # boundary reach the end of the text, which would empty the tail.
                 for pattern in [r"[.!?]", r",", r"\s"]:
-                    match = re.search(pattern, text[context_size:])
+                    match = re.search(pattern, text[cutoff:])
                     if match:
-                        cutoff = context_size + match.start() + 1
+                        boundary = cutoff + match.start() + 1
+                        if boundary < len(text):
+                            cutoff = boundary
                         break
                 splitted_text.extend(
                     self._split_texts_to_fit_model_specs(
-                        client, model, [text[:cutoff]], context_size
+                        client, model, [text[:cutoff]], context_size, prefix
                     )
                 )
                 splitted_text.extend(
                     self._split_texts_to_fit_model_specs(
-                        client, model, [text[cutoff:]], context_size
+                        client, model, [text[cutoff:]], context_size, prefix
                     )
                 )
             else:
                 splitted_text.append((text, num_tokens))
         return splitted_text
 
-    def get_num_tokens(self, model: str, credentials: dict, texts: list[str]) -> list[int]:
+    def get_num_tokens(
+        self, model: str, credentials: dict, texts: list[str]
+    ) -> list[int]:
         """
         Get number of tokens for given prompt messages
 
@@ -161,15 +235,8 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         :param text: text to embed
         :return: estimated token count
         """
-        # in case the model does not support count_token action
-        # we can use the flash-lite model to approximate the token count
-        count_model = (
-            model
-            if "countTokens" in (client.models.get(model=model).supported_actions or [])
-            else "gemini-2.0-flash-lite"
-        )
         try:
-            response = client.models.count_tokens(model=count_model, contents=[text])
+            response = client.models.count_tokens(model=model, contents=[text])
             if tokens := response.total_tokens:
                 return tokens
             return self._get_num_tokens_by_gpt2(text)
@@ -208,22 +275,41 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         """
 
         # call embedding model
-        task_type = to_task_type(input_type.value)
-        config = EmbedContentConfig(task_type=task_type.name) if task_type else None
-        response = client.models.embed_content(model=model, contents=texts, config=config)
+        task_type = (
+            None
+            if model in EMBEDDING_2_MODELS
+            else TASK_TYPE_BY_INPUT_TYPE.get(input_type)
+        )
+        config = EmbedContentConfig(task_type=task_type) if task_type else None
+        logical_texts = texts if isinstance(texts, list) else [texts]
+        prefix = self._retrieval_prefix(model, input_type)
+        contents = [self._as_user_content(prefix + text) for text in logical_texts]
+        response = client.models.embed_content(
+            model=model, contents=contents, config=config
+        )
 
         if response.embeddings is None:
             raise InvokeError(f"Unable to get embeddings from '{model}' model")
 
+        if len(response.embeddings) != len(logical_texts):
+            raise InvokeError(
+                f"Expected {len(logical_texts)} embeddings from '{model}' model, "
+                f"got {len(response.embeddings)}"
+            )
+
         result: list[tuple[list[float], Optional[int]]] = []
         for embedding in response.embeddings:
             embeddings = embedding.values or []
-            used_tokens = embedding.statistics.token_count if embedding.statistics else None
+            used_tokens = (
+                embedding.statistics.token_count if embedding.statistics else None
+            )
             result.append((embeddings, int(used_tokens) if used_tokens else None))
 
         return result
 
-    def _calc_response_usage(self, model: str, credentials: dict, tokens: int) -> EmbeddingUsage:
+    def _calc_response_usage(
+        self, model: str, credentials: dict, tokens: int
+    ) -> EmbeddingUsage:
         """
         Calculate response usage
 
@@ -234,7 +320,10 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         """
         # get input price info
         input_price_info = self.get_price(
-            model=model, credentials=credentials, price_type=PriceType.INPUT, tokens=tokens
+            model=model,
+            credentials=credentials,
+            price_type=PriceType.INPUT,
+            tokens=tokens,
         )
 
         # transform usage
@@ -249,3 +338,193 @@ class GeminiTextEmbeddingModel(_CommonGemini, TextEmbeddingModel):
         )
 
         return usage
+
+    def _detect_image_mime_type(
+        self, base64_str: str, validate_format: bool = False
+    ) -> str:
+        """
+        Detect image MIME type from base64 string
+
+        :param base64_str: base64 string
+        :param validate_format: if True, raise error for unsupported formats
+        :return: MIME type (e.g., 'image/jpeg', 'image/png')
+        """
+        try:
+            # Remove data URI prefix if present
+            if "," in base64_str:
+                base64_str = base64_str.split(",", 1)[1]
+
+            data = base64.b64decode(base64_str, validate=True)
+
+            # Check file signatures
+            if data.startswith(b"\xff\xd8\xff"):
+                return "image/jpeg"
+            elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "image/png"
+            elif data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+                mime = "image/gif"
+            elif data.startswith(b"WEBP", 8):
+                mime = "image/webp"
+            else:
+                mime = "application/octet-stream" if validate_format else "image/jpeg"
+
+            # Validate format for Gemini Embedding 2 (only JPEG and PNG are supported)
+            if validate_format and mime not in self.SUPPORTED_IMAGE_FORMATS:
+                raise ValueError(
+                    f"Unsupported image format: {mime}. "
+                    f"Gemini Embedding 2 only supports: {', '.join(sorted(self.SUPPORTED_IMAGE_FORMATS))}"
+                )
+            return mime
+        except ValueError:
+            raise
+        except binascii.Error:
+            logger.warning(
+                "Failed to decode base64 image data, defaulting to image/jpeg",
+                exc_info=True,
+            )
+            return "image/jpeg"
+
+    def _get_output_dimension(self, model: str, credentials: dict) -> Optional[int]:
+        """
+        Get output dimension from model properties (for MRL support)
+
+        :param model: model name
+        :param credentials: model credentials
+        :return: output dimension if configured, None otherwise
+        """
+        try:
+            model_schema = self.get_model_schema(model, credentials)
+            if model_schema and model_schema.model_properties:
+                return model_schema.model_properties.get("output_dimension")
+        except Exception:
+            logger.warning(
+                "Failed to get output_dimension from model schema", exc_info=True
+            )
+        return None
+
+    def _invoke_multimodal(
+        self,
+        model: str,
+        credentials: dict,
+        documents: list[MultiModalContent],
+        user: Optional[str] = None,
+        input_type: EmbeddingInputType = EmbeddingInputType.DOCUMENT,
+    ) -> MultiModalEmbeddingResult:
+        """
+        Invoke multimodal embedding model
+
+        :param model: model name
+        :param credentials: model credentials
+        :param documents: multimodal documents to embed
+        :param user: unique user id
+        :param input_type: input type
+        :return: embeddings result
+        """
+        self.started_at = time.perf_counter()
+        client = genai.Client(api_key=credentials["google_api_key"])
+
+        # Convert MultiModalContent to Google Genai format, tracking content types
+        contents = []  # converted content for API call
+        content_is_image = []  # parallel list: True if image, False if text
+        original_texts = []  # parallel list: original text string (or None for images)
+        for document in documents:
+            if document.content_type == MultiModalContentType.TEXT:
+                text = self._retrieval_prefix(model, input_type) + document.content
+                contents.append(self._as_user_content(text))
+                content_is_image.append(False)
+                original_texts.append(text)
+            elif document.content_type == MultiModalContentType.IMAGE:
+                # Validate image format (Gemini Embedding 2 only supports JPEG and PNG)
+                mime_type = self._detect_image_mime_type(
+                    document.content, validate_format=True
+                )
+                # Decode base64 and create Part object
+                base64_str = document.content
+                if "," in base64_str:
+                    base64_str = base64_str.split(",", 1)[1]
+                image_data = base64.b64decode(base64_str)
+                part = types.Part.from_bytes(data=image_data, mime_type=mime_type)
+                contents.append(self._as_user_content(part))
+                content_is_image.append(True)
+                original_texts.append(None)
+            else:
+                raise ValueError(
+                    f"Unsupported content type: {document.content_type}. "
+                    f"Gemini Embedding 2 currently supports TEXT and IMAGE."
+                )
+
+        max_chunks = self._get_max_chunks(model, credentials)
+
+        # Batch processing if needed
+        embeddings = []
+        used_tokens = 0
+
+        image_tokens = 0
+        # Process in batches
+        for i in range(0, len(contents), max_chunks):
+            batch_contents = contents[i : i + max_chunks]
+
+            # Prepare config with optional output_dimension (MRL support)
+            task_type = (
+                None
+                if model in EMBEDDING_2_MODELS
+                else TASK_TYPE_BY_INPUT_TYPE.get(input_type)
+            )
+            output_dimension = self._get_output_dimension(model, credentials)
+
+            config_kwargs = {}
+            if task_type:
+                config_kwargs["task_type"] = task_type
+            if output_dimension:
+                config_kwargs["output_dimensionality"] = output_dimension
+
+            config = EmbedContentConfig(**config_kwargs) if config_kwargs else None
+
+            # Call embedding API
+            response = client.models.embed_content(
+                model=model, contents=batch_contents, config=config
+            )
+
+            if response.embeddings is None:
+                raise InvokeError(f"Unable to get embeddings from '{model}' model")
+
+            if len(response.embeddings) != len(batch_contents):
+                raise InvokeError(
+                    f"Expected {len(batch_contents)} embeddings from '{model}' model, "
+                    f"got {len(response.embeddings)}"
+                )
+
+            # Process embeddings
+            batch_original_texts = original_texts[i : i + max_chunks]
+            batch_is_image = content_is_image[i : i + max_chunks]
+            for j, embedding in enumerate(response.embeddings):
+                embedding_values = embedding.values or []
+                embeddings.append(embedding_values)
+
+                if (
+                    embedding.statistics
+                    and embedding.statistics.token_count is not None
+                ):
+                    count = int(embedding.statistics.token_count)
+                elif batch_is_image[j]:
+                    count = self.IMAGE_TOKEN_ESTIMATE
+                else:
+                    count = self._get_num_tokens_by_gpt2(batch_original_texts[j])
+                used_tokens += count
+                if batch_is_image[j]:
+                    image_tokens += count
+
+        # Calculate usage
+        usage = self._calc_response_usage(
+            model=model, credentials=credentials, tokens=used_tokens
+        )
+
+        if model in EMBEDDING_2_MODELS:
+            usage.total_price += (
+                image_tokens * (Decimal("0.45") - usage.unit_price) * usage.price_unit
+            )
+        return MultiModalEmbeddingResult(
+            model=model,
+            embeddings=embeddings,
+            usage=usage,
+        )

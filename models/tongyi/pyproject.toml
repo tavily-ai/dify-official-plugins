@@ -5,15 +5,19 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 
-# uv pip compile pyproject.toml -o ./requirements.txt
+# Managed with uv; refresh the lockfile with `uv lock`.
 dependencies = [
-    "dify_plugin==0.7.0",
-    "numpy~=2.2.4",
-    "dashscope~=1.25.2",
-    "openai~=2.3.0",
-    "pydub~=0.25.1",
+    "dify_plugin>=0.10.2,<0.11.0",
+    "numpy>=2.5.3",
+    "dashscope>=1.27.4",
+    "openai>=3.8.0",
+    "pydub>=0.25.1",
+    "pyyaml>=6.0.3",
+    "requests>=2.34.2",
 ]
 
 # uv run black . -C -l 100 && uv run ruff check --fix
 [dependency-groups]
-dev = []
+dev = [
+    "pytest>=9.1.1",
+]

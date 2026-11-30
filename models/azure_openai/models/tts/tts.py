@@ -7,7 +7,6 @@ from dify_plugin.errors.model import (
     InvokeBadRequestError,
 )
 from dify_plugin.interfaces.model.tts_model import TTSModel
-from openai import AzureOpenAI
 from ..common import _CommonAzureOpenAI
 from ..constants import TTS_BASE_MODELS, AzureBaseModel
 
@@ -60,12 +59,13 @@ class AzureOpenAIText2SpeechModel(_CommonAzureOpenAI, TTSModel):
                 credentials=credentials,
                 content_text="Hello Dify!",
                 voice=self._get_model_default_voice(model, credentials),
+                use_cache=False,
             )
         except Exception as ex:
             raise CredentialsValidateFailedError(str(ex))
 
     def _tts_invoke_streaming(
-        self, model: str, credentials: dict, content_text: str, voice: str
+        self, model: str, credentials: dict, content_text: str, voice: str, *, use_cache: bool = True
     ) -> Any:
         """
         _tts_invoke_streaming text2speech model
@@ -76,64 +76,53 @@ class AzureOpenAIText2SpeechModel(_CommonAzureOpenAI, TTSModel):
         :return: text translated to audio file
         """
         try:
-            credentials_kwargs = self._to_credential_kwargs(credentials)
-            client = AzureOpenAI(**credentials_kwargs)
+            client = self._create_client(credentials, use_cache=use_cache)
+            audio_type = self._get_model_audio_type(model, credentials)
             max_length = 3500
             if len(content_text) > max_length:
                 sentences = self._split_text_into_sentences(
                     content_text, max_length=max_length
                 )
-                executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(3, len(sentences))
-                )
-                futures = [
-                    executor.submit(
-                        client.audio.speech.with_streaming_response.create,
+                # The OpenAI SDK's with_streaming_response.create returns a
+                # deferred context manager: the HTTP request fires on
+                # __enter__, not on .create(). Fetch each sentence inside a
+                # worker (real parallelism), buffer the bytes, and yield them
+                # in order. Contexts and the executor always close.
+                def _fetch_sentence_audio(sentence: str) -> bytes:
+                    with client.audio.speech.with_streaming_response.create(
                         model=model,
-                        response_format="mp3",
-                        input=sentences[i],
+                        response_format=audio_type,
+                        input=sentence,
                         voice=voice,
-                    )
-                    for i in range(len(sentences))
-                ]
-                for future in futures:
-                    yield from future.result().__enter__().iter_bytes(1024)
+                    ) as response:
+                        return b"".join(response.iter_bytes(1024))
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(3, len(sentences))
+                ) as executor:
+                    futures = [
+                        executor.submit(_fetch_sentence_audio, sentence)
+                        for sentence in sentences
+                    ]
+                    for future in futures:
+                        yield future.result()
             else:
-                response = client.audio.speech.with_streaming_response.create(
+                with client.audio.speech.with_streaming_response.create(
                     model=model,
                     voice=voice,
-                    response_format="mp3",
+                    response_format=audio_type,
                     input=content_text.strip(),
-                )
-                yield from response.__enter__().iter_bytes(1024)
+                ) as response:
+                    yield from response.iter_bytes(1024)
         except Exception as ex:
             raise InvokeBadRequestError(str(ex))
-
-    def _process_sentence(self, sentence: str, model: str, voice, credentials: dict):
-        """
-        _tts_invoke openai text2speech model api
-
-        :param model: model name
-        :param credentials: model credentials
-        :param voice: model timbre
-        :param sentence: text content to be translated
-        :return: text translated to audio file
-        """
-        credentials_kwargs = self._to_credential_kwargs(credentials)
-        client = AzureOpenAI(**credentials_kwargs)
-        response = client.audio.speech.create(
-            model=model, voice=voice, input=sentence.strip()
-        )
-        if isinstance(response.read(), bytes):
-            return response.read()
 
     def get_customizable_model_schema(
         self, model: str, credentials: dict
     ) -> Optional[AIModelEntity]:
-        ai_model_entity = self._get_ai_model_entity(
-            credentials["base_model_name"], model
-        )
-        return ai_model_entity.entity
+        base_model_name = self._get_base_model_name(credentials)
+        ai_model_entity = self._get_ai_model_entity(base_model_name, model)
+        return ai_model_entity.entity if ai_model_entity else None
 
     @staticmethod
     def _get_ai_model_entity(base_model_name: str, model: str) -> AzureBaseModel | None:
@@ -141,7 +130,7 @@ class AzureOpenAIText2SpeechModel(_CommonAzureOpenAI, TTSModel):
             if ai_model_entity.base_model_name == base_model_name:
                 ai_model_entity_copy = copy.deepcopy(ai_model_entity)
                 ai_model_entity_copy.entity.model = model
-                ai_model_entity_copy.entity.label.en_US = model
-                ai_model_entity_copy.entity.label.zh_Hans = model
+                ai_model_entity_copy.entity.label.en_us = model
+                ai_model_entity_copy.entity.label.zh_hans = model
                 return ai_model_entity_copy
         return None

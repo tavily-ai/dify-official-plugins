@@ -16,23 +16,23 @@ help:
   url:
     en_US: https://console.huaweicloud.com/modelarts/?locale=zh-cn&region=cn-southwest-2#/model-studio/authmanage
 icon_large:
-  en_US: maas_square.svg
+  en_US: icon.svg
 icon_small:
-  en_US: maas_square.svg
+  en_US: icon.svg
 label:
   en_US: Huawei Cloud MaaS
   zh_Hans: 华为云MaaS平台
 model_credential_schema:
   credential_form_schemas:
     - label:
-        en_US: Custom API endpoint URL
-        zh_Hans: 自定义 API endpoint 地址
+        en_US: API Base URL
+        zh_Hans: API Base URL
       placeholder:
-        en_US: Base URL, e.g. https://api.modelarts-maas.com/v1 or https://{region}.modelarts-maas.com/v1/infers/{service-id}/v1
-        zh_Hans: Base URL, e.g. https://api.modelarts-maas.com/v1 or https://{region}.modelarts-maas.com/v1/infers/{service-id}/v1
+        en_US: Base URL, e.g. https://api.modelarts-maas.com/v2 or https://{region}.modelarts-maas.com/v1/infers/{service-id}/v1
+        zh_Hans: Base URL, e.g. https://api.modelarts-maas.com/v2 or https://{region}.modelarts-maas.com/v1/infers/{service-id}/v1
       required: true
       type: text-input
-      variable: endpoint_url
+      variable: maas_base_url
     - label:
         en_US: API Key
       placeholder:

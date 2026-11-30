@@ -5,20 +5,31 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 
-# uv pip compile pyproject.toml -o ./requirements.txt
+# Managed with uv; refresh the lockfile with `uv lock`.
 dependencies = [
-    "dify_plugin==0.7.0",
-    "anthropic==0.42.0",
-    "google-genai==1.51.0",
-    "google-api-core==2.23.0",
-    "Pillow==11.3.0",
-    "tiktoken==0.8.0",
-    "google-cloud-aiplatform[all]==1.128.0",
-    "sentencepiece==0.2.0",
-    "google-auth==2.29.0",
-    "anthropic[vertex]==0.42.0",
+    # 0.10.0 introduces get_current_session(), required to resolve the
+    # current Dify app_id for Vertex AI request labels.
+    "dify_plugin>=0.10.2",
+    "anthropic[vertex]>=1.4.0",
+    "google-genai>=2.22.0",
+    "google-api-core>=2.36.0",
+    "google-auth>=2.57.1",
+    "google-cloud-aiplatform>=2.1.0",
+    "pillow>=12.3.0",
+    "requests>=2.34.2",
+    # Detects the encoding of non-UTF-8 text documents (e.g. Shift_JIS) sent to Claude.
+    "charset-normalizer>=3.5.1",
+    "sentencepiece>=0.2.2",
+    "tiktoken>=0.14.0",
+    "mistralai[gcp]>=2.9.4",
 ]
 
 # uv run black . -C -l 100 && uv run ruff check --fix
 [dependency-groups]
-dev = []
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

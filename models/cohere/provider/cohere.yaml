@@ -16,9 +16,13 @@ help:
   url:
     en_US: https://dashboard.cohere.com/api-keys
 icon_large:
-  en_US: icon_l_en.svg
+  en_US: icon.svg
+icon_large_dark:
+  en_US: icon-dark.svg
 icon_small:
-  en_US: icon_s_en.svg
+  en_US: icon.svg
+icon_small_dark:
+  en_US: icon-dark.svg
 label:
   en_US: Cohere
   zh_Hans: Cohere
@@ -54,11 +58,11 @@ model_credential_schema:
     type: secret-input
     variable: api_key
   - label:
-      en_US: API Base
-      zh_Hans: API Base
+      en_US: API Base URL
+      zh_Hans: API Base URL
     placeholder:
-      en_US: Enter your API Base, e.g. https://api.cohere.ai/v1
-      zh_Hans: 在此输入您的 API Base，如 https://api.cohere.ai/v1
+      en_US: Enter your API Base URL, e.g. https://api.cohere.ai/v1
+      zh_Hans: 在此输入您的 API Base URL，如 https://api.cohere.ai/v1
     required: false
     type: text-input
     variable: base_url
@@ -96,11 +100,11 @@ provider_credential_schema:
     type: secret-input
     variable: api_key
   - label:
-      en_US: API Base
-      zh_Hans: API Base
+      en_US: API Base URL
+      zh_Hans: API Base URL
     placeholder:
-      en_US: Enter your API Base, e.g. https://api.cohere.ai/v1
-      zh_Hans: 在此输入您的 API Base，如 https://api.cohere.ai/v1
+      en_US: Enter your API Base URL, e.g. https://api.cohere.ai/v1
+      zh_Hans: 在此输入您的 API Base URL，如 https://api.cohere.ai/v1
     required: false
     type: text-input
     variable: base_url

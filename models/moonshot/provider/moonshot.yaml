@@ -18,9 +18,13 @@ help:
   url:
     en_US: https://platform.moonshot.cn/console/api-keys
 icon_large:
-  en_US: icon_l_en.png
+  en_US: icon.svg
+icon_large_dark:
+  en_US: icon-dark.svg
 icon_small:
-  en_US: icon_k2_s_en.png
+  en_US: icon.svg
+icon_small_dark:
+  en_US: icon-dark.svg
 label:
   en_US: Moonshot
   zh_Hans: 月之暗面
@@ -89,10 +93,10 @@ provider_credential_schema:
     type: secret-input
     variable: api_key
   - label:
-      en_US: API Base
+      en_US: API Base URL
     placeholder:
-      en_US: Base URL, e.g. https://api.moonshot.cn/v1
-      zh_Hans: Base URL, 如：https://api.moonshot.cn/v1
+      en_US: Optional — leave blank to auto-detect, or set to override.
+      zh_Hans: 选填 — 留空自动检测，或填写以覆盖。
     required: false
     type: text-input
     variable: endpoint_url

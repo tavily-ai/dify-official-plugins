@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 from collections.abc import Generator
@@ -14,20 +15,30 @@ from dify_plugin.entities.model.llm import (
 )
 from dify_plugin.entities.model.message import (
     AssistantPromptMessage,
+    ImagePromptMessageContent,
     PromptMessage,
     PromptMessageContentType,
     SystemPromptMessage,
+    TextPromptMessageContent,
     ToolPromptMessage,
     UserPromptMessage,
 )
 from dify_plugin.entities.tool import ToolInvokeMessage, ToolProviderType
+from dify_plugin.file.file import File, FileType
 from dify_plugin.interfaces.agent import (
     AgentModelConfig,
     AgentStrategy,
     ToolEntity,
     ToolInvokeMeta,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+from strategies.tool_allowlist import coerce_allowed_tools, filter_allowed_tools
+from strategies.tool_response import should_forward_file_message
+
+THINK_START = "<think>"
+THINK_END = "</think>"
+
 
 class LogMetadata:
     """Metadata keys for logging"""
@@ -86,17 +97,104 @@ class FunctionCallingParams(BaseModel):
     instruction: str | None
     model: AgentModelConfig
     tools: list[ToolEntity] | None
+    files: list[File] | None = None
+    allowed_tools: list[str] | None = None
     maximum_iterations: int = 3
     context: list[ContextItem] | None = None
+
+    @field_validator("files", mode="before")
+    @classmethod
+    def discard_empty_file_entries(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [item for item in value if item is not None]
+        return value
+
+    @field_validator("allowed_tools", mode="before")
+    @classmethod
+    def normalize_allowed_tools(cls, value: Any) -> list[str] | None:
+        return coerce_allowed_tools(value)
 
 
 class FunctionCallingAgentStrategy(AgentStrategy):
     query: str = ""
     instruction: str | None = ""
+    files: list[File] | None = None
+
+    @staticmethod
+    def _format_tool_response(
+        *,
+        response: ToolInvokeMessage,
+        provider_type: ToolProviderType,
+    ) -> str:
+        if response.type == ToolInvokeMessage.MessageType.TEXT:
+            return cast(ToolInvokeMessage.TextMessage, response.message).text
+        if response.type == ToolInvokeMessage.MessageType.JSON:
+            json_message = cast(ToolInvokeMessage.JsonMessage, response.message)
+            if (
+                provider_type == ToolProviderType.WORKFLOW
+                or getattr(json_message, "suppress_output", False)
+            ):
+                return ""
+            text = json.dumps(
+                json_message.json_object,
+                ensure_ascii=False,
+            )
+            return f"tool response: {text}."
+        if response.type == ToolInvokeMessage.MessageType.VARIABLE:
+            return ""
+        raise ValueError(f"unsupported tool response type: {response.type}")
+
+    @staticmethod
+    def _get_streaming_content_state(
+        *,
+        content: str,
+        function_call_state: bool,
+        thinking_started: bool,
+        iteration_step: int,
+        max_iteration_steps: int,
+    ) -> tuple[bool, bool]:
+        should_stream = (
+            not function_call_state
+            or iteration_step == max_iteration_steps
+            or (thinking_started and content.strip() == THINK_END)
+        )
+        if should_stream:
+            if content.strip() == THINK_START:
+                thinking_started = True
+            elif content.strip() == THINK_END:
+                thinking_started = False
+        return should_stream, thinking_started
 
     @property
     def _user_prompt_message(self) -> UserPromptMessage:
-        return UserPromptMessage(content=self.query)
+        image_contents = [
+            self._to_image_prompt_content(file)
+            for file in self.files or []
+            if file.type == FileType.IMAGE
+        ]
+        if not image_contents:
+            return UserPromptMessage(content=self.query)
+
+        return UserPromptMessage(
+            content=[*image_contents, TextPromptMessageContent(data=self.query)]
+        )
+
+    @staticmethod
+    def _to_image_prompt_content(file: File) -> ImagePromptMessageContent:
+        image_format = (file.extension or "").lstrip(".").lower()
+        if not image_format and file.mime_type and "/" in file.mime_type:
+            image_format = file.mime_type.split("/", maxsplit=1)[1]
+        if image_format == "jpg":
+            image_format = "jpeg"
+        image_format = image_format or "png"
+
+        return ImagePromptMessageContent(
+            format=image_format,
+            base64_data=base64.b64encode(file.blob).decode("ascii"),
+            mime_type=file.mime_type or f"image/{image_format}",
+            filename=file.filename or "",
+            detail=ImagePromptMessageContent.DETAIL.LOW,
+        )
 
     @property
     def _system_prompt_message(self) -> SystemPromptMessage:
@@ -114,12 +212,13 @@ class FunctionCallingAgentStrategy(AgentStrategy):
         query = fc_params.query
         self.query = query
         self.instruction = fc_params.instruction
+        self.files = fc_params.files or []
         history_prompt_messages = fc_params.model.history_prompt_messages
         history_prompt_messages.insert(0, self._system_prompt_message)
         history_prompt_messages.append(self._user_prompt_message)
 
         # convert tool messages
-        tools = fc_params.tools
+        tools = filter_allowed_tools(fc_params.tools, fc_params.allowed_tools)
         tool_instances = {tool.identity.name: tool for tool in tools} if tools else {}
         prompt_messages_tools = self._init_prompt_tools(tools)
 
@@ -196,6 +295,7 @@ class FunctionCallingAgentStrategy(AgentStrategy):
 
             # save full response
             response = ""
+            thinking_started = False
 
             # save tool call names and inputs
             tool_call_names = ""
@@ -216,20 +316,31 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                         if isinstance(chunk.delta.message.content, list):
                             for content in chunk.delta.message.content:
                                 response += content.data
-                                if (
-                                    not function_call_state
-                                    or iteration_step == max_iteration_steps
-                                ):
+                                should_stream, thinking_started = (
+                                    self._get_streaming_content_state(
+                                        content=content.data,
+                                        function_call_state=function_call_state,
+                                        thinking_started=thinking_started,
+                                        iteration_step=iteration_step,
+                                        max_iteration_steps=max_iteration_steps,
+                                    )
+                                )
+                                if should_stream:
                                     yield self.create_text_message(content.data)
                         else:
-                            response += str(chunk.delta.message.content)
-                            if (
-                                not function_call_state
-                                or iteration_step == max_iteration_steps
-                            ):
-                                yield self.create_text_message(
-                                    str(chunk.delta.message.content)
+                            response_content = str(chunk.delta.message.content)
+                            response += response_content
+                            should_stream, thinking_started = (
+                                self._get_streaming_content_state(
+                                    content=response_content,
+                                    function_call_state=function_call_state,
+                                    thinking_started=thinking_started,
+                                    iteration_step=iteration_step,
+                                    max_iteration_steps=max_iteration_steps,
                                 )
+                            )
+                            if should_stream:
+                                yield self.create_text_message(response_content)
 
                     if chunk.delta.usage:
                         self.increase_usage(llm_usage, chunk.delta.usage)
@@ -326,6 +437,7 @@ class FunctionCallingAgentStrategy(AgentStrategy):
             # Check if max iterations reached (but allow tool calls when max_iteration_steps == 1)
             if tool_calls and iteration_step == max_iteration_steps and max_iteration_steps > 1:
                 # Max iterations reached, return message instead of calling tools
+                iteration_limit_messages = []
                 for tool_call_id, tool_call_name, tool_call_args in tool_calls:
                     # Create log entry for the skipped tool call
                     tool_call_started_at = time.perf_counter()
@@ -344,16 +456,18 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                     yield tool_call_log
 
                     # Return error message instead of calling tool
+                    iteration_limit_message = (
+                        f"Maximum iteration limit ({max_iteration_steps}) reached. "
+                        f"Cannot call tool '{tool_call_name}'. "
+                        f"Please consider increasing the iteration limit."
+                    )
                     tool_response = {
                         "tool_call_id": tool_call_id,
                         "tool_call_name": tool_call_name,
-                        "tool_response": (
-                            f"Maximum iteration limit ({max_iteration_steps}) reached. "
-                            f"Cannot call tool '{tool_call_name}'. "
-                            f"Please consider increasing the iteration limit."
-                        ),
+                        "tool_response": iteration_limit_message,
                     }
                     tool_responses.append(tool_response)
+                    iteration_limit_messages.append(iteration_limit_message)
 
                     yield self.finish_log_message(
                         log=tool_call_log,
@@ -393,22 +507,29 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                             name=tool_call_name,
                         )
                     )
+                # Surface the limit in the node text output so the run does not
+                # end as a silent success with an empty answer.
+                yield self.create_text_message("\n".join(iteration_limit_messages))
             else:
                 for tool_call_id, tool_call_name, tool_call_args in tool_calls:
-                    tool_instance = tool_instances[tool_call_name]
+                    tool_instance = tool_instances.get(tool_call_name)
                     tool_call_started_at = time.perf_counter()
                     tool_call_log = self.create_log_message(
                         label=f"CALL {tool_call_name}",
                         data={},
                         metadata={
                             LogMetadata.STARTED_AT: time.perf_counter(),
-                            LogMetadata.PROVIDER: tool_instance.identity.provider,
+                            LogMetadata.PROVIDER: tool_instance.identity.provider
+                            if tool_instance
+                            else "",
                         },
                         parent=round_log,
                         status=ToolInvokeMessage.LogMessage.LogStatus.START,
                     )
                     yield tool_call_log
+                    tool_error: str | None = None
                     if not tool_instance:
+                        tool_error = f"there is not a tool named {tool_call_name}"
                         tool_response = {
                             "tool_call_id": tool_call_id,
                             "tool_call_name": tool_call_name,
@@ -420,8 +541,9 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                     else:
                         # invoke tool
                         try:
+                            provider_type = ToolProviderType(tool_instance.provider_type)
                             tool_invoke_responses = self.session.tool.invoke(
-                                provider_type=ToolProviderType(tool_instance.provider_type),
+                                provider_type=provider_type,
                                 provider=tool_instance.identity.provider,
                                 tool_name=tool_instance.identity.name,
                                 parameters={
@@ -435,10 +557,10 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                                     tool_invoke_response.type
                                     == ToolInvokeMessage.MessageType.TEXT
                                 ):
-                                    tool_result += cast(
-                                        ToolInvokeMessage.TextMessage,
-                                        tool_invoke_response.message,
-                                    ).text
+                                    tool_result += self._format_tool_response(
+                                        response=tool_invoke_response,
+                                        provider_type=provider_type,
+                                    )
                                 elif (
                                     tool_invoke_response.type
                                     == ToolInvokeMessage.MessageType.LINK
@@ -452,6 +574,8 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                                         + "."
                                         + " please tell user to check it."
                                     )
+                                    if should_forward_file_message(tool_invoke_response):
+                                        yield tool_invoke_response
                                 elif tool_invoke_response.type in {
                                     ToolInvokeMessage.MessageType.IMAGE_LINK,
                                     ToolInvokeMessage.MessageType.IMAGE,
@@ -496,14 +620,18 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                                     tool_invoke_response.type
                                     == ToolInvokeMessage.MessageType.JSON
                                 ):
-                                    text = json.dumps(
-                                        cast(
-                                            ToolInvokeMessage.JsonMessage,
-                                            tool_invoke_response.message,
-                                        ).json_object,
-                                        ensure_ascii=False,
+                                    tool_result += self._format_tool_response(
+                                        response=tool_invoke_response,
+                                        provider_type=provider_type,
                                     )
-                                    tool_result += f"tool response: {text}."
+                                elif (
+                                    tool_invoke_response.type
+                                    == ToolInvokeMessage.MessageType.VARIABLE
+                                ):
+                                    tool_result += self._format_tool_response(
+                                        response=tool_invoke_response,
+                                        provider_type=provider_type,
+                                    )
                                 elif (
                                     tool_invoke_response.type
                                     == ToolInvokeMessage.MessageType.BLOB
@@ -511,12 +639,19 @@ class FunctionCallingAgentStrategy(AgentStrategy):
                                     tool_result += "Generated file ... "
                                     # TODO: convert to agent invoke message
                                     yield tool_invoke_response
+                                elif (
+                                    tool_invoke_response.type
+                                    == ToolInvokeMessage.MessageType.FILE
+                                ):
+                                    tool_result += "Generated file ... "
+                                    yield tool_invoke_response
                                 else:
                                     tool_result += (
                                         f"tool response: {tool_invoke_response.message!r}."
                                     )
                         except Exception as e:
                             tool_result = f"tool invoke error: {e!s}"
+                            tool_error = tool_result
                         tool_response = {
                             "tool_call_id": tool_call_id,
                             "tool_call_name": tool_call_name,
@@ -529,12 +664,18 @@ class FunctionCallingAgentStrategy(AgentStrategy):
 
                     yield self.finish_log_message(
                         log=tool_call_log,
+                        status=ToolInvokeMessage.LogMessage.LogStatus.ERROR
+                        if tool_error
+                        else ToolInvokeMessage.LogMessage.LogStatus.SUCCESS,
+                        error=tool_error,
                         data={
                             "output": tool_response,
                         },
                         metadata={
                             LogMetadata.STARTED_AT: tool_call_started_at,
-                            LogMetadata.PROVIDER: tool_instance.identity.provider,
+                            LogMetadata.PROVIDER: tool_instance.identity.provider
+                            if tool_instance
+                            else "",
                             LogMetadata.FINISHED_AT: time.perf_counter(),
                             LogMetadata.ELAPSED_TIME: time.perf_counter()
                             - tool_call_started_at,
@@ -634,6 +775,20 @@ class FunctionCallingAgentStrategy(AgentStrategy):
         """
         return bool(llm_result.message.tool_calls)
 
+    @staticmethod
+    def _parse_tool_call_arguments(arguments: str | None) -> dict[str, Any]:
+        if not arguments:
+            return {}
+        try:
+            return json.loads(arguments)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Failed to parse tool-call arguments as JSON (error at position {e.pos}). "
+                f"This often happens when the model's output is truncated or malformed mid-generation. "
+                f"If using Claude with Thinking enabled, try increasing your 'max_tokens' or "
+                f"reducing your 'thinking_budget' in model settings."
+            ) from e
+
     def extract_tool_calls(
         self, llm_result_chunk: LLMResultChunk
     ) -> list[tuple[str, str, dict[str, Any]]]:
@@ -645,9 +800,7 @@ class FunctionCallingAgentStrategy(AgentStrategy):
         """
         tool_calls = []
         for prompt_message in llm_result_chunk.delta.message.tool_calls:
-            args = {}
-            if prompt_message.function.arguments != "":
-                args = json.loads(prompt_message.function.arguments)
+            args = self._parse_tool_call_arguments(prompt_message.function.arguments)
 
             tool_calls.append(
                 (
@@ -670,9 +823,7 @@ class FunctionCallingAgentStrategy(AgentStrategy):
         """
         tool_calls = []
         for prompt_message in llm_result.message.tool_calls:
-            args = {}
-            if prompt_message.function.arguments != "":
-                args = json.loads(prompt_message.function.arguments)
+            args = self._parse_tool_call_arguments(prompt_message.function.arguments)
 
             tool_calls.append(
                 (

@@ -1,2 +1,0 @@
-dify_plugin~=0.7.1
-pydantic~=2.8.2

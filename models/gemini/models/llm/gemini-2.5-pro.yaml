@@ -1,4 +1,4 @@
-# https://ai.google.dev/gemini-api/docs/models?hl=zh-cn#gemini-2.5-pro
+# https://ai.google.dev/gemini-api/docs/models/gemini-2.5-pro
 model: gemini-2.5-pro
 label:
   en_US: Gemini 2.5 Pro
@@ -23,15 +23,7 @@ parameter_rules:
     max: 2
   - name: top_p
     use_template: top_p
-  - name: top_k
-    label:
-      zh_Hans: 取样数量
-      en_US: Top k
-    type: int
-    help:
-      zh_Hans: 仅从每个后续标记的前 K 个选项中采样。
-      en_US: Only sample from the top K options for each subsequent token.
-    required: false
+    default: 0.95
   - name: max_output_tokens
     use_template: max_tokens
     default: 65536
@@ -70,7 +62,7 @@ parameter_rules:
     help:
       en_US: Grounding with Google Search
       zh_Hans: Google 事实核查
-      ja_JP: Google検索に基づいた応答をします。
+      ja_JP: Google 検索に基づいた応答をします。
   - name: url_context
     type: boolean
     required: true
@@ -95,9 +87,19 @@ parameter_rules:
       en_US: Lets Gemini use code to solve complex tasks
       zh_Hans: 让 Gemini 使用代码来解决复杂任务。
       ja_JP: Gemini にコードを使って複雑なタスクを解決させましょう。
+  - name: flex_inference
+    type: boolean
+    required: true
+    default: false
+    label:
+      en_US: Flex inference
+      zh_Hans: Flex 推理
+    help:
+      en_US: Use the Gemini Flex service tier (lower cost, best-effort latency). See https://ai.google.dev/gemini-api/docs/flex-inference
+      zh_Hans: 使用 Gemini Flex 服务层级（约半价、尽力而为型延迟）。详见 https://ai.google.dev/gemini-api/docs/flex-inference?hl=zh-cn
   - name: json_schema
     use_template: json_schema
-# https://ai.google.dev/gemini-api/docs/pricing?hl=zh-cn#gemini-2.5-pro
+# https://ai.google.dev/gemini-api/docs/pricing#gemini-2.5-pro
 pricing:
   input: '1.25'
   output: '10.00'

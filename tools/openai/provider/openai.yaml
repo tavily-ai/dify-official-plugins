@@ -43,7 +43,8 @@ identity:
   description:
     en_US: OpenAI Image Generation and Editing
     zh_Hans: OpenAI 图像生成和编辑
-  icon: icon.png
+  icon: icon.svg
+  icon_dark: icon-dark.svg
   label:
     en_US: OpenAI
     zh_Hans: OpenAI
@@ -54,6 +55,8 @@ identity:
 tools:
 - tools/gpt_image_generate.yaml
 - tools/gpt_image_edit.yaml
+- tools/gpt_image_2_generate.yaml
+- tools/gpt_image_2_edit.yaml
 - tools/dalle2.yaml
 - tools/dalle3.yaml
 - tools/deep_research.yaml

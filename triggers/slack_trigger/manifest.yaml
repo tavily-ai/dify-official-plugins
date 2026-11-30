@@ -5,6 +5,7 @@ description:
   ja_JP: Slack ワークスペースのイベントを受信するためのトリガープラグインのサンプルです。
   zh_Hans: Slack 工作区事件触发器插件示例。
 icon: icon.svg
+icon_dark: icon-dark.svg
 label:
   en_US: Slack
   ja_JP: Slack
@@ -17,7 +18,7 @@ meta:
     entrypoint: main
     language: python
     version: "3.12"
-  version: 0.0.1
+  version: 0.2.0
   minimum_dify_version: 1.10.0
 name: slack_trigger
 plugins:
@@ -25,13 +26,8 @@ plugins:
     - provider/slack.yaml
 resource:
   memory: 1048576
-  permission:
-    model:
-      enabled: true
-      llm: true
-    tool:
-      enabled: true
+  permission: {}
 tags:
   - utilities
 type: plugin
-version: 0.0.1
+version: 0.3.2

@@ -1,37 +1,68 @@
 # Tavily
 
-## Overview
+The Tavily tool connects your Dify agents to an AI-native search engine built specifically for LLMs. Unlike traditional search APIs that return raw links, Tavily delivers clean, structured, and contextually relevant results ready for AI consumption.
 
-Tavily is a search API designed for AI agents and applications, offering precise and context-aware search results. It handles complex search queries and extracts relevant information from the web, providing structured output.
+## Available Actions
+
+| Action       | Description                                      | Best For                                                 |
+| ------------ | ------------------------------------------------ | -------------------------------------------------------- |
+| **Search**   | AI-optimized web search with relevance scoring   | General queries, real-time information, fact-checking    |
+| **Extract**  | Pull structured content from specific URLs       | Reading articles, parsing documentation, data extraction |
+| **Crawl**    | Deep crawl websites following internal links     | Site audits, comprehensive data collection               |
+| **Map**      | Discover and map all URLs within a domain        | Site structure analysis, content discovery               |
+| **Research** | Multi-step autonomous research on complex topics | In-depth reports, market research, due diligence         |
 
 ## Configuration
 
-### 1. Apply for an API Key
+### 1. Get Your API Key
 
-Apply for an API Key at [Tavily](https://app.tavily.com/home).
+Sign up and get your API key at [app.tavily.com](https://app.tavily.com).
 
-### 2. Get Tavily tools from Plugin Marketplace
+Free tier includes **1,000 API credits/month**.
 
-The Tavily tools could be found at the Plugin Marketplace, please install it.
+![](./_assets/apikey.gif)
 
-### 3. Fill in the configuration in Dify
+### 2. Install from Plugin Marketplace
 
-On the Dify navigation page, go to Tools > Tavily > Authentication to fill in the API Key.
+Navigate to **Plugin Marketplace** in Dify and search for "Tavily". Click **Install**.
 
-![](./_assets/tavily_1.PNG)
+### 3. Add Your API Key
 
-### 4. Using the tool
+Go to **Tools → Tavily → Authentication** and paste your API key.
 
-You can use the Tavily tool in the following application types:
+Optionally, set **Tavily server's Base URL** (`base_url`) to use a custom API endpoint for all five actions. Leave it empty to use `https://api.tavily.com`.
 
-#### Chatflow / Workflow applications
+![](./_assets/tavilytool.gif)
 
-![](./_assets/tavily_2.PNG)
+Tavily requests from the Dify integration include `X-Client-Name: dify` for client attribution.
 
-Both Chatflow and Workflow applications support adding Tavily series tool nodes, providing two tools: extract and search.
+### 4. Add a Tool node to your flow
 
-#### Agent applications
+Add a Node → Tool → Tavily. All five actions are available:
 
-![](./_assets/tavily_3.PNG)
+<p align="center">
+  <img src="./_assets/actions.png" />
+</p>
 
-Select the Tavily tool you need to add in the Agent application, then enter commands to call the tool.
+## Search Options and Research Waiting
+
+Search keeps a default of five results. Optional controls let you prefer included domains, boost or filter a language, request publication dates (beta), use safe search, and match quoted phrases exactly. Domain mode requires included domains; language filtering requires a language. Safe search supports basic and advanced depths. Chunk limits of 1–3 apply to basic, advanced and fast search; ultra-fast ignores them.
+
+Research creates one task and polls for up to ten minutes between responses. If the task remains pending, the tool returns a timeout message with its request ID instead of submitting another task. This polling limit does not cancel the remote task; an in-flight SDK request or a Dify host timeout has its own lifetime.
+
+## Common Patterns
+
+**Fact-checking workflow:**  
+User question → Search (include_answer: true) → LLM validates and responds
+
+**Content aggregation:**  
+Topic → Search → Extract (top URLs) → LLM summarizes
+
+**Competitive analysis:**  
+Competitor URL → Map → Crawl key pages → LLM analyzes
+
+## Resources
+
+- [Tavily Docs](https://docs.tavily.com/documentation/api-reference/introduction)
+- [Tavily Dashboard](https://app.tavily.com)
+- [Tavily Discord](https://discord.gg/TPu2gkaWp2)

@@ -3,7 +3,7 @@ configurate_methods:
   - predefined-model
 description:
   en_US: Google's Gemini model.
-  zh_Hans: 谷歌提供的 Gemini 模型.
+  zh_Hans: 谷歌提供的 Gemini 模型。
 extra:
   python:
     model_sources:
@@ -17,9 +17,13 @@ help:
   url:
     en_US: https://ai.google.dev/
 icon_large:
-  en_US: icon_l_en.svg
+  en_US: icon.svg
+icon_large_dark:
+  en_US: icon-dark.svg
 icon_small:
-  en_US: icon_s_en.svg
+  en_US: icon.svg
+icon_small_dark:
+  en_US: icon-dark.svg
 label:
   en_US: Gemini
 models:
@@ -54,10 +58,35 @@ provider_credential_schema:
       en_US: Files URL
     placeholder:
       en_US: Enter the Local FILES URL prefix to get better upload performance
-      zh_Hans: 在此输入本地文件地址的URL前缀
+      zh_Hans: 在此输入本地文件地址的 URL 前缀
     required: false
     type: text-input
     variable: file_url
+  - label:
+      en_US: Enable request metadata
+      zh_Hans: 启用请求元数据
+    help:
+      text:
+        en_US: >-
+          Attach Dify app_id and dify_source to each Gemini request as
+          labels, so usage can be attributed to a specific Dify app in
+          Cloud Billing. Default is disabled.
+        zh_Hans: >-
+          将 Dify app_id 与 dify_source 作为标签附加到每次 Gemini 请求，
+          以便在 Cloud Billing 中按 Dify 应用归因用量。默认禁用。
+    options:
+    - label:
+        en_US: Disabled
+        zh_Hans: 禁用
+      value: disabled
+    - label:
+        en_US: Enabled
+        zh_Hans: 启用
+      value: enabled
+    required: false
+    type: select
+    variable: enable_request_metadata
+    default: disabled
 supported_model_types:
   - llm
   - text-embedding

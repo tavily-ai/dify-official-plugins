@@ -1,7 +1,8 @@
 import base64
-import logging
 import json
+import logging
 import os
+import re
 import tempfile
 import uuid
 from collections.abc import Generator
@@ -9,6 +10,10 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Optional, Union, cast
 
+# isort: off
+import dify_plugin  # noqa: F401 - patches gevent before HTTP SDK imports
+# isort: on
+import openai
 import requests
 from dashscope import Generation, MultiModalConversation, get_tokenizer
 from dashscope.api_entities.dashscope_response import GenerationResponse
@@ -38,6 +43,7 @@ from dify_plugin.entities.model.llm import (
 )
 from dify_plugin.entities.model.message import (
     AssistantPromptMessage,
+    AudioPromptMessageContent,
     DocumentPromptMessageContent,
     ImagePromptMessageContent,
     PromptMessage,
@@ -48,7 +54,7 @@ from dify_plugin.entities.model.message import (
     TextPromptMessageContent,
     ToolPromptMessage,
     UserPromptMessage,
-    VideoPromptMessageContent, AudioPromptMessageContent,
+    VideoPromptMessageContent,
 )
 from dify_plugin.errors.model import (
     CredentialsValidateFailedError,
@@ -60,11 +66,21 @@ from dify_plugin.errors.model import (
     InvokeServerUnavailableError,
 )
 from dify_plugin.interfaces.model.large_language_model import LargeLanguageModel
-from openai import OpenAI
-from models._common import get_http_base_address
+
+from models._common import (
+    get_compatible_base_url,
+    get_http_base_address,
+    has_custom_api_host,
+)
+
 from ..constant import BURY_POINT_HEADER
+from .qwen_long import MAX_DOCUMENT_INPUT_BASE64_BYTES, QwenLongFiles
 
 logger = logging.getLogger(__name__)
+
+# 仅匹配 Dify 历史协议的完整块，不跨越其他 think 标签去补全损坏的历史。
+# 无来源标记时，同格式的正文示例也会被视为思考块；不推断其真实来源。
+_HISTORY_THINK_PATTERN = re.compile(r"<think>\n(?:(?!</?think>).)*\n</think>", re.DOTALL)
 
 
 class TongyiLargeLanguageModel(LargeLanguageModel):
@@ -125,19 +141,29 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         :param tools: tools for tool calling
         :return:
         """
-        if self.get_customizable_model_schema(model, credentials) is not None:
-            return 0
         if model in {"qwen-turbo-chat", "qwen-plus-chat"}:
             model = model.replace("-chat", "")
         if model == "farui-plus":
             model = "qwen-farui-plus"
+
+        prompt = self._convert_messages_to_prompt(prompt_messages)
+
+        # DashScope only ships a local tokenizer for the Qwen series. Any other
+        # model -- hosted third-party models (kimi/glm/deepseek/...) or
+        # user-defined customizable models -- is unsupported there, so fall back
+        # to the offline gpt2 estimator. This keeps Dify's prompt trimming and
+        # max_tokens budgeting working with a usable, non-zero token count
+        # instead of the previous behaviour of always returning 0.
         if model in self.tokenizers:
             tokenizer = self.tokenizers[model]
         else:
-            tokenizer = get_tokenizer(model)
+            try:
+                tokenizer = get_tokenizer(model)
+            except UnsupportedModel:
+                return self._get_num_tokens_by_gpt2(prompt)
             self.tokenizers[model] = tokenizer
-        tokens = tokenizer.encode(self._convert_messages_to_prompt(prompt_messages))
-        return len(tokens)
+
+        return len(tokenizer.encode(prompt))
 
     def validate_credentials(self, model: str, credentials: dict) -> None:
         """
@@ -148,15 +174,57 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         :return:
         """
         try:
-            self._generate(
+            result = self._generate(
                 model=model,
                 credentials=credentials,
                 prompt_messages=[UserPromptMessage(content="ping")],
                 model_parameters={"temperature": 0.5},
                 stream=False,
             )
+            # Thinking models can force streaming even for this non-streaming
+            # probe. Consume it so deferred API errors are not reported as success.
+            if isinstance(result, Generator):
+                for _ in result:
+                    pass
         except Exception as ex:
             raise CredentialsValidateFailedError(str(ex))
+
+    def _validate_and_filter_model_parameters(
+        self, model: str, model_parameters: dict, credentials: dict
+    ) -> dict:
+        parameters = dict(model_parameters)
+        # Normalize before the SDK's schema validation too: a workflow may
+        # still contain an old numeric effort while thinking is disabled.
+        self._normalize_deepseek_parameters(model, parameters)
+        return super()._validate_and_filter_model_parameters(model, parameters, credentials)
+
+    @staticmethod
+    def _normalize_deepseek_parameters(model: str, parameters: dict) -> None:
+        # Bailian's API takes named effort levels, not the open-weight model's
+        # numeric budget. Keep this scoped to the registered DeepSeek models.
+        effort_options = {
+            "deepseek-v4.1-flash": ("low", "high", "max"),
+            "deepseek-v4.1-flash-1017": ("low", "high", "max"),
+            "deepseek-v4-pro": ("high", "max"),
+            "deepseek-v4-flash-0731": ("low", "high", "max"),
+        }
+        if model not in effort_options:
+            return
+        parameters.setdefault("enable_thinking", True)
+        if parameters["enable_thinking"] is False:
+            parameters.pop("reasoning_effort", None)
+            return
+        effort = parameters.get("reasoning_effort")
+        if effort is None or effort == "":
+            parameters.pop("reasoning_effort", None)
+            return
+        if effort not in effort_options[model]:
+            choices = ", ".join(effort_options[model])
+            raise InvokeBadRequestError(
+                f"{model}: reasoning_effort must be one of {choices}. "
+                "Numeric reasoning budgets are not supported; reselect the "
+                "reasoning effort in the model settings."
+            )
 
     def _generate(
         self,
@@ -182,6 +250,9 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         :param user: unique user id
         :return: full response or stream response chunk generator result
         """
+        # Do not mutate the caller's saved workflow parameters.
+        model_parameters = dict(model_parameters)
+        self._normalize_deepseek_parameters(model, model_parameters)
         credentials_kwargs = self._to_credential_kwargs(credentials)
         mode = self.get_model_mode(model, credentials)
         if model in {"qwen-turbo-chat", "qwen-plus-chat"}:
@@ -193,7 +264,51 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
             extra_model_kwargs["stop"] = stop
 
         response_format = model_parameters.get("response_format")
-        if response_format:
+        json_schema = model_parameters.pop("json_schema", None)
+        if response_format == "json_schema":
+            if not json_schema:
+                raise InvokeBadRequestError(
+                    "json_schema is required when response_format is json_schema"
+                )
+            if isinstance(json_schema, str):
+                try:
+                    json_schema = json.loads(json_schema)
+                except json.JSONDecodeError as exc:
+                    raise InvokeBadRequestError(f"Invalid json_schema: {exc}") from exc
+            if not isinstance(json_schema, dict) or not isinstance(json_schema.get("schema"), dict):
+                raise InvokeBadRequestError("json_schema must be an object containing a schema object")
+            json_schema = dict(json_schema)
+            json_schema.setdefault("strict", True)
+            model_parameters["response_format"] = {
+                "type": "json_schema",
+                "json_schema": json_schema,
+            }
+            if any(
+                isinstance(
+                    content,
+                    (ImagePromptMessageContent, VideoPromptMessageContent, AudioPromptMessageContent),
+                )
+                for message in prompt_messages
+                if isinstance(message.content, list)
+                for content in message.content
+            ):
+                # shortcut: media needs schema prompting until DashScope supports strict schemas for media.
+                model_parameters["response_format"] = {"type": "json_object"}
+                schema_prompt = "Return a JSON object matching this JSON Schema:\n" + json.dumps(
+                    json_schema["schema"], ensure_ascii=False
+                )
+                prompt_messages = list(prompt_messages)
+                if (
+                    prompt_messages
+                    and isinstance(prompt_messages[0], SystemPromptMessage)
+                    and isinstance(prompt_messages[0].content, str)
+                ):
+                    prompt_messages[0] = prompt_messages[0].model_copy(
+                        update={"content": prompt_messages[0].content + "\n\n" + schema_prompt}
+                    )
+                else:
+                    prompt_messages.insert(0, SystemPromptMessage(content=schema_prompt))
+        elif response_format and not isinstance(response_format, dict):
             model_parameters["response_format"] = {"type": response_format}
 
         if model.startswith("qwen-mt"):
@@ -210,7 +325,57 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
             if len(prompt_messages) > 1:
                 prompt_messages = prompt_messages[-1:]
             if prompt_messages[-1].role != PromptMessageRole.USER:
-                raise ValueError("There is one and only one User Message in the messages array.")
+                raise ValueError(
+                    "There is one and only one User Message in the messages array."
+                )
+        # For models that support enable_thinking, set a stable default when omitted.
+        # Reference: https://help.aliyun.com/zh/model-studio/deep-thinking
+        thinking_capable_models = {
+            # Qwen Plus/Turbo series (default: thinking disabled, but explicit False ensures consistency)
+            "qwen-plus-latest", "qwen-plus-2025-04-28",
+            "qwen-turbo-latest", "qwen-turbo-2025-04-28",
+            "qwen-flash", "qwen-flash-2025-07-28",
+            # Qwen3 Max, VL Plus/Flash, and Omni Flash series (default: thinking disabled, but explicit False ensures consistency)
+            "qwen3-max-2026-01-23", "qwen3-max-preview",
+            "qwen3-vl-plus", "qwen3-vl-plus-2025-09-23", "qwen3-vl-flash",
+            "qwen3-omni-flash-2025-12-01",
+            # Qwen4 series
+            "qwen4-max",
+            # Qwen3.5/3.6/3.7/3.8 series
+            "qwen3.8-max",
+            "qwen3.8-flash",
+            "qwen3.7-max",
+            "qwen3.7-plus", "qwen3.7-plus-2026-05-26",
+            "qwen3.7-flash", "qwen3.7-flash-2026-07-15",
+            "qwen3.6-plus", "qwen3.6-plus-2026-04-02",
+            "qwen3.6-flash", "qwen3.6-flash-2026-04-16",
+            "qwen3.5-plus", "qwen3.5-plus-2026-02-15",
+            "qwen3.5-flash", "qwen3.5-flash-2026-02-23",
+            # GLM series (default: thinking ENABLED - must explicitly disable)
+            "glm-5.1", "glm-5", "glm-4.7", "glm-4.6", "glm-4.5", "glm-4.5-air",
+            # DeepSeek V3 series (default: thinking disabled)
+            "deepseek-v3.2", "deepseek-v3.2-exp", "deepseek-v3.1",
+        }
+        # Models that think by default and preserve thinking unless told not to.
+        preserved_thinking_models = ("qwen3.8-max", "qwen4-max")
+        if model in thinking_capable_models and "enable_thinking" not in model_parameters:
+            model_parameters["enable_thinking"] = model in preserved_thinking_models
+        if model in preserved_thinking_models:
+            if not model_parameters["enable_thinking"]:
+                model_parameters.pop("reasoning_effort", None)
+            elif (
+                model == "qwen3.8-max"
+                and (temperature := model_parameters.get("temperature")) is not None
+                and temperature < 0.6
+            ):
+                # DashScope resets values below 0.6 to 0.6 in thinking mode.
+                model_parameters["temperature"] = 0.6
+            # Dify stores reasoning in content, which preserved thinking rejects.
+            model_parameters["preserve_thinking"] = False
+
+        extra_headers_str = ''
+        if model_parameters.get('extra_headers',''):
+            extra_headers_str = model_parameters.pop('extra_headers')
 
         params = {
             "model": model,
@@ -218,62 +383,178 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
             **credentials_kwargs,
             **extra_model_kwargs,
         }
+        # 使用归一化后的有效参数；本轮关闭思考时，旧历史仍可能包含思考块。
+        strip_history_thinking = (
+            model in preserved_thinking_models and params.get("preserve_thinking") is False
+        )
         model_schema = self.get_model_schema(model, credentials)
 
         incremental_output = False if tools else stream
 
-        thinking_business_qwen3 = model in ("qwen-plus-latest", "qwen-plus-2025-04-28",
-                                            "qwen-turbo-latest", "qwen-turbo-2025-04-28") \
-                                  and model_parameters.get("enable_thinking", False)
+        thinking_business_qwen3 = model in (
+            "qwen-plus-latest",
+            "qwen-plus-2025-04-28",
+            "qwen-turbo-latest",
+            "qwen-turbo-2025-04-28",
+            "qwen-flash", "qwen-flash-2025-07-28",
+            "qwen3-max-2026-01-23", "qwen3-max-preview",
+            "qwen3-vl-plus", "qwen3-vl-plus-2025-09-23", "qwen3-vl-flash",
+            "qwen3-omni-flash-2025-12-01",
+            "qwen4-max",
+            "qwen3.8-max",
+            "qwen3.8-flash",
+            "qwen3.7-max",
+            "qwen3.7-plus", "qwen3.7-plus-2026-05-26",
+            "qwen3.7-flash", "qwen3.7-flash-2026-07-15",
+            "qwen3.6-plus", "qwen3.6-plus-2026-04-02",
+            "qwen3.5-plus", "qwen3.5-plus-2026-02-15",
+            "qwen3.5-flash", "qwen3.5-flash-2026-02-23",
+        ) and model_parameters.get("enable_thinking", False)
 
-        # Qwen3 business edition (Thinking Mode), Qwen3 open-source edition (excluding coder and max variants), QwQ, and QVQ models only supports streaming output.
-        # Note: qwen3-coder-xx and qwen3-max-xx models support non-streaming output.
-        qwen3_requires_stream = (
-            model.startswith("qwen3-") 
-            and not model.startswith(("qwen3-coder", "qwen3-max"))
+        # GLM models with thinking capability (default: thinking enabled)
+        thinking_glm = model in ("glm-5", "glm-4.7", "glm-4.6", "glm-4.5", "glm-4.5-air") \
+                        and model_parameters.get("enable_thinking", False)
+
+        # Kimi models with thinking capability: kimi-k2.5 (when enable_thinking=true) and kimi-k2-thinking
+        thinking_kimi = (
+            model == "kimi-k2.5" and model_parameters.get("enable_thinking", False)
+        ) or model == "kimi-k2-thinking"
+
+        thinking_deepseek_v4 = (
+            model in (
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1-flash-1017",
+                "deepseek-v4-pro",
+                "deepseek-v4-flash",
+                "deepseek-v4-flash-0731",
+            )
+            and model_parameters.get("enable_thinking", True)
         )
-        common_force_condition = thinking_business_qwen3 or qwen3_requires_stream
+
+        # Thinking-mode models that need streamed responses so reasoning_content is preserved.
+        # Note: qwen3-coder-xx, qwen3-max-xx, qwen3-vl-plus/flash, and qwen3.5-xx models support non-streaming output.
+        qwen3_requires_stream = model.startswith("qwen3-") and not model.startswith(
+            ("qwen3-coder", "qwen3-max", "qwen3-vl-plus", "qwen3-vl-flash", "qwen3.5-")
+        )
+        common_force_condition = (
+            thinking_business_qwen3
+            or qwen3_requires_stream
+            or thinking_kimi
+            or thinking_glm
+            or thinking_deepseek_v4
+        )
         if common_force_condition or model.startswith(("qwq-", "qvq-")):
             stream = True
-        # Qwen3 business edition (Thinking Mode), Qwen3 open-source edition (excluding coder and max variants), QwQ, and QVQ models only supports incremental_output set to True.
+        # Qwen3 business edition (Thinking Mode), Qwen3 open-source edition (excluding coder, max, and VL Plus/Flash variants), QwQ, QVQ, Kimi, and GLM thinking models only supports incremental_output set to True.
         if common_force_condition or model.startswith(("qwq-", "qvq-")):
             incremental_output = True
 
         base_address = get_http_base_address(credentials)
-        
-        # The parameter `enable_omni_output_audio_url` must be set to true when using the Omni model in non-streaming mode.
-        if model.startswith("qwen3-omni-") and not stream:
-            params["enable_omni_output_audio_url"] = True
 
-        if ModelFeature.VISION in (model_schema.features or []):
-            params["messages"] = self._convert_prompt_messages_to_tongyi_messages(
-                credentials, prompt_messages, rich_content=True
-            )
-            response = MultiModalConversation.call(
-                **params,
-                stream=stream,
-                headers=self._get_market_bury_point_header(params["messages"]),
-                incremental_output=incremental_output,
-                base_address=base_address)
-        else:
-            params["messages"] = self._convert_prompt_messages_to_tongyi_messages(
-                credentials, prompt_messages
-            )
-            response = Generation.call(
-                **params,
-                headers=self._get_market_bury_point_header(params["messages"]),
-                result_format="message",
-                stream=stream,
-                incremental_output=incremental_output,
-                base_address=base_address
-            )
+        qwen_long_files = None
+        session = requests.Session()
+        try:
+            if ModelFeature.VISION in (model_schema.features or []):
+                params["messages"] = self._convert_prompt_messages_to_tongyi_messages(
+                    prompt_messages,
+                    rich_content=True,
+                    strip_history_thinking=strip_history_thinking,
+                )
+                response = MultiModalConversation.call(
+                    **params,
+                    stream=stream,
+                    headers=self._build_request_headers(
+                        params["messages"], extra_headers_str, credentials
+                    ),
+                    incremental_output=incremental_output,
+                    base_address=base_address,
+                    session=session,
+                )
+            else:
+                if model.startswith("qwen-long"):
+                    # A workspace-specific host pins its own region, so only guard
+                    # the shared international host that is known to lack Qwen-Long.
+                    if (
+                        not has_custom_api_host(credentials)
+                        and credentials.get("use_international_endpoint", "false") == "true"
+                    ):
+                        raise InvokeBadRequestError(
+                            "Qwen-Long is only available in the Beijing region."
+                        )
+                    if tools:
+                        raise InvokeBadRequestError("Qwen-Long does not support tools.")
+                    qwen_long_files = QwenLongFiles(
+                        openai.OpenAI(
+                            api_key=credentials["dashscope_api_key"],
+                            base_url=get_compatible_base_url(credentials),
+                            max_retries=0,
+                            timeout=120,
+                        )
+                    )
+                    params["messages"] = self._convert_qwen_long_prompt_messages(
+                        qwen_long_files, prompt_messages
+                    )
+                else:
+                    params["messages"] = (
+                        self._convert_prompt_messages_to_tongyi_messages(
+                            prompt_messages,
+                            strip_history_thinking=strip_history_thinking,
+                        )
+                    )
+                response = Generation.call(
+                    **params,
+                    headers=self._build_request_headers(
+                        params["messages"], extra_headers_str, credentials
+                    ),
+                    result_format="message",
+                    stream=stream,
+                    incremental_output=incremental_output,
+                    base_address=base_address,
+                    session=session,
+                )
+        except BaseException:
+            self._cleanup_temp_files()
+            if qwen_long_files:
+                qwen_long_files.cleanup()
+            session.close()
+            raise
+
         if stream:
-            return self._handle_generate_stream_response(
-                model, credentials, response, prompt_messages, incremental_output,
+            result = self._handle_generate_stream_response(
+                model,
+                credentials,
+                response,
+                prompt_messages,
+                incremental_output,
             )
-        return self._handle_generate_response(
-            model, credentials, response, prompt_messages
-        )
+            if qwen_long_files:
+                result = self._cleanup_qwen_long_stream(result, qwen_long_files)
+            return self._cleanup_session_stream(result, session)
+        try:
+            return self._handle_generate_response(
+                model, credentials, response, prompt_messages
+            )
+        finally:
+            if qwen_long_files:
+                qwen_long_files.cleanup()
+            session.close()
+
+    @staticmethod
+    def _cleanup_session_stream(result: Generator, session: requests.Session) -> Generator:
+        try:
+            yield from result
+        finally:
+            session.close()
+
+    @staticmethod
+    def _cleanup_qwen_long_stream(
+        result: Generator,
+        files: QwenLongFiles,
+    ) -> Generator:
+        try:
+            yield from result
+        finally:
+            files.cleanup()
 
     def _handle_generate_response(
         self,
@@ -294,14 +575,19 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         try:
             if response.status_code not in {200, HTTPStatus.OK}:
                 # Get request_id (if present) and forward it to the error handler.
-                request_id = getattr(response, 'request_id', None)
-                self._handle_error_response(response.status_code, response.message, model, request_id)
+                request_id = getattr(response, "request_id", None)
+                self._handle_error_response(
+                    response.status_code, response.message, model, request_id
+                )
 
             resp_content = response.output.choices[0].message.content
             # special for qwen-vl
             if isinstance(resp_content, list):
                 resp_content = resp_content[0]["text"]
-            assistant_prompt_message = AssistantPromptMessage(content=resp_content)
+            assistant_prompt_message = AssistantPromptMessage(
+                content=resp_content,
+                tool_calls=response.output.choices[0].message.get("tool_calls", []),
+            )
             usage = self._calc_response_usage(
                 model,
                 credentials,
@@ -321,24 +607,24 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
     def _handle_tool_call_stream(self, response, tool_calls, incremental_output):
         tool_calls_stream = response.output.choices[0].message["tool_calls"]
         for tool_call_stream in tool_calls_stream:
-            idx = tool_call_stream.get('index')
+            idx = tool_call_stream.get("index")
             if idx >= len(tool_calls):
                 tool_calls.append(tool_call_stream)
             else:
-                if tool_call_stream.get('function'):
-                    func_name = tool_call_stream.get('function').get('name')
+                if tool_call_stream.get("function"):
+                    func_name = tool_call_stream.get("function").get("name")
                     tool_call_obj = tool_calls[idx]
                     if func_name:
                         if incremental_output:
-                            tool_call_obj['function']['name'] += func_name
+                            tool_call_obj["function"]["name"] += func_name
                         else:
-                            tool_call_obj['function']['name'] = func_name
-                    args = tool_call_stream.get('function').get('arguments')
+                            tool_call_obj["function"]["name"] = func_name
+                    args = tool_call_stream.get("function").get("arguments")
                     if args:
                         if incremental_output:
-                            tool_call_obj['function']['arguments'] += args
+                            tool_call_obj["function"]["arguments"] += args
                         else:
-                            tool_call_obj['function']['arguments'] = args
+                            tool_call_obj["function"]["arguments"] = args
 
     def _handle_generate_stream_response(
         self,
@@ -359,36 +645,58 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         :return: llm response chunk generator result
         """
         is_reasoning = False
-        # This is used to handle unincremental output correctly
-        full_text = ""
+        last_content = ""
+        last_reasoning_content = ""
         tool_calls = []
         try:
             for index, response in enumerate(responses):
                 if response.status_code not in {200, HTTPStatus.OK}:
                     # Get request_id (if present) and forward it to the error handler.
-                    request_id = getattr(response, 'request_id', None)
-                    self._handle_error_response(response.status_code, response.message, model, request_id)
+                    request_id = getattr(response, "request_id", None)
+                    self._handle_error_response(
+                        response.status_code, response.message, model, request_id
+                    )
 
-                resp_finish_reason = response.output.choices[0].finish_reason
-                if resp_finish_reason is not None and resp_finish_reason != "null":
-                    resp_content = response.output.choices[0].message.content
-                    assistant_prompt_message = AssistantPromptMessage(content="")
-                    if "tool_calls" in response.output.choices[0].message:
-                        self._handle_tool_call_stream(response, tool_calls, incremental_output)
-                    elif resp_content:
-                        if isinstance(resp_content, list):
-                            resp_content = resp_content[0]["text"]
-                        if incremental_output:
-                            assistant_prompt_message.content = resp_content
-                            full_text += resp_content
-                        else:
-                            assistant_prompt_message.content = resp_content.replace(
-                                full_text, "", 1
-                            )
-                            full_text = resp_content
-                    elif is_reasoning:
-                        assistant_prompt_message.content = "\n</think>"
-                        full_text += "\n</think>"
+                choice = response.output.choices[0]
+                message = choice.message
+                finished = choice.finish_reason not in (None, "null")
+                content = message.get("content") or ""
+                if isinstance(content, list):
+                    content = content[0].get("text") if isinstance(content[0], dict) else ""
+                content = str(content or "")
+                reasoning_content = message.get("reasoning_content") or ""
+                if isinstance(reasoning_content, list):
+                    reasoning_content = "\n".join(map(str, reasoning_content))
+                else:
+                    reasoning_content = str(reasoning_content)
+
+                if not incremental_output:
+                    # Diff raw fields before adding local think tags.
+                    content, last_content = content.removeprefix(last_content), content
+                    reasoning_content, last_reasoning_content = (
+                        reasoning_content.removeprefix(last_reasoning_content),
+                        reasoning_content,
+                    )
+
+                text = ""
+                if reasoning_content:
+                    if not is_reasoning:
+                        text = "<think>\n"
+                        is_reasoning = True
+                    text += reasoning_content
+                if is_reasoning and (content or message.get("tool_calls") or finished):
+                    text += "\n</think>"
+                    is_reasoning = False
+                text += content
+
+                if message.get("tool_calls"):
+                    self._handle_tool_call_stream(response, tool_calls, incremental_output)
+                if not text and not finished:
+                    continue
+
+                assistant_prompt_message = AssistantPromptMessage(content=text)
+                delta = LLMResultChunkDelta(index=index, message=assistant_prompt_message)
+                if finished:
                     if tool_calls:
                         message_tool_calls = []
                         for tool_call_obj in tool_calls:
@@ -402,60 +710,16 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                             )
                             message_tool_calls.append(message_tool_call)
                         assistant_prompt_message.tool_calls = message_tool_calls
-                    usage = response.usage
-                    usage = self._calc_response_usage(
-                        model, credentials, usage.input_tokens, usage.output_tokens
+                    delta.finish_reason = choice.finish_reason
+                    delta.usage = self._calc_response_usage(
+                        model,
+                        credentials,
+                        response.usage.input_tokens,
+                        response.usage.output_tokens,
                     )
-                    yield LLMResultChunk(
-                        model=model,
-                        prompt_messages=prompt_messages,
-                        delta=LLMResultChunkDelta(
-                            index=index,
-                            message=assistant_prompt_message,
-                            finish_reason=resp_finish_reason,
-                            usage=usage,
-                        ),
-                    )
-                else:
-                    message = response.output.choices[0].message
-
-                    resp_content, is_reasoning = self._wrap_thinking_by_reasoning_content(
-                        message, is_reasoning
-                    )
-                    
-                    content_to_yield = []
-                    if resp_content:
-                        if incremental_output:
-                            delta = resp_content
-                            full_text += delta
-                        else:
-                            delta = resp_content.replace(full_text, "", 1)
-                            full_text = resp_content
-                        content_to_yield.append(delta)
-
-                    if "tool_calls" in message:
-                        if is_reasoning:
-                            content_to_yield.append("\n</think>")
-                            # In incremental mode (stream=True), full_text accumulates the generated content.
-                            # In non-incremental mode, full_text tracks the raw API response state for delta calculation.
-                            # Since "\n</think>" is synthesized locally and not part of the API response,
-                            # we must NOT update full_text in non-incremental mode to avoid sync issues.
-                            if incremental_output:
-                                full_text += "\n</think>"
-                            is_reasoning = False
-                        self._handle_tool_call_stream(response, tool_calls, incremental_output)
-                    
-                    if content_to_yield:
-                        assistant_prompt_message = AssistantPromptMessage(
-                            content="".join(content_to_yield)
-                        )
-                        yield LLMResultChunk(
-                            model=model,
-                            prompt_messages=prompt_messages,
-                            delta=LLMResultChunkDelta(
-                                index=index, message=assistant_prompt_message
-                            ),
-                        )
+                yield LLMResultChunk(
+                    model=model, prompt_messages=prompt_messages, delta=delta
+                )
         finally:
             self._cleanup_temp_files()
 
@@ -489,7 +753,9 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                         message_text = f"{human_prompt} {sub_message.data}"
                         break
             else:
-                raise TypeError(f"[convert_one_message_to_text] Unexpected content type: {type(content)}")
+                raise TypeError(
+                    f"[convert_one_message_to_text] Unexpected content type: {type(content)}"
+                )
         elif isinstance(message, AssistantPromptMessage):
             message_text = f"{ai_prompt} {content}"
         elif isinstance(message, SystemPromptMessage | ToolPromptMessage):
@@ -511,16 +777,132 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         )
         return text.rstrip()
 
+    def _convert_qwen_long_prompt_messages(
+        self,
+        files: QwenLongFiles,
+        prompt_messages: list[PromptMessage],
+    ) -> list[dict]:
+        normalized_messages: list[
+            tuple[str, str, list[DocumentPromptMessageContent]]
+        ] = []
+        document_count = 0
+        document_base64_bytes = 0
+        index = 0
+
+        while index < len(prompt_messages):
+            prompt_message = prompt_messages[index]
+            if isinstance(prompt_message, SystemPromptMessage):
+                if isinstance(prompt_message.content, list) and any(
+                    not isinstance(content, TextPromptMessageContent)
+                    for content in prompt_message.content
+                ):
+                    raise InvokeBadRequestError(
+                        "Qwen-Long only supports text system messages."
+                    )
+                text = prompt_message.get_text_content().strip()
+                if text:
+                    normalized_messages.append(("system", text, []))
+                index += 1
+                continue
+
+            if isinstance(prompt_message, UserPromptMessage):
+                user_run = []
+                while index < len(prompt_messages) and isinstance(
+                    prompt_messages[index], UserPromptMessage
+                ):
+                    user_run.append(prompt_messages[index])
+                    index += 1
+
+                texts = []
+                documents = []
+                for user_message in user_run:
+                    if isinstance(user_message.content, list):
+                        for content in user_message.content:
+                            if isinstance(content, DocumentPromptMessageContent):
+                                documents.append(content)
+                            elif not isinstance(content, TextPromptMessageContent):
+                                raise InvokeBadRequestError(
+                                    f"Qwen-Long does not support {content.type.value} input."
+                                )
+                    texts.append(user_message.get_text_content().strip())
+
+                question = "\n".join(text for text in texts if text)
+                if not question:
+                    raise InvokeBadRequestError(
+                        "Qwen-Long requires a non-empty text question."
+                    )
+                normalized_messages.append(("user", question, documents))
+                document_count += len(documents)
+                document_base64_bytes += sum(
+                    len(document.base64_data) for document in documents
+                )
+                continue
+
+            if isinstance(prompt_message, AssistantPromptMessage):
+                if isinstance(prompt_message.content, list) and any(
+                    not isinstance(content, TextPromptMessageContent)
+                    for content in prompt_message.content
+                ):
+                    raise InvokeBadRequestError(
+                        "Qwen-Long only supports text assistant messages."
+                    )
+                normalized_messages.append(
+                    ("assistant", prompt_message.get_text_content() or " ", [])
+                )
+                index += 1
+                continue
+
+            if isinstance(prompt_message, ToolPromptMessage):
+                raise InvokeBadRequestError("Qwen-Long does not support tool messages.")
+
+            raise ValueError(f"Got unknown type {prompt_message}")
+
+        if document_count > 100:
+            raise InvokeBadRequestError(
+                "Qwen-Long supports at most 100 documents per request."
+            )
+        if document_base64_bytes > MAX_DOCUMENT_INPUT_BASE64_BYTES:
+            raise InvokeBadRequestError(
+                "Qwen-Long document input exceeds this plugin's aggregate size limit."
+            )
+
+        has_role_definition = bool(
+            normalized_messages
+            and normalized_messages[0][0] == "system"
+            and normalized_messages[0][1]
+        )
+        if document_count and not has_role_definition:
+            normalized_messages.insert(
+                0, ("system", "You are a helpful assistant.", [])
+            )
+
+        messages = []
+        for role, text, documents in normalized_messages:
+            if role == "system" and text:
+                messages.append({"role": "system", "content": text})
+            if documents:
+                file_ids = [
+                    f"fileid://{files.upload(document)}" for document in documents
+                ]
+                messages.append({"role": "system", "content": ",".join(file_ids)})
+            if role != "system":
+                messages.append({"role": role, "content": text})
+
+        files.wait_until_processed()
+        return messages
+
     def _convert_prompt_messages_to_tongyi_messages(
         self,
-        credentials: dict,
         prompt_messages: list[PromptMessage],
         rich_content: bool = False,
+        *,
+        strip_history_thinking: bool = False,
     ) -> list[dict]:
         """
         Convert prompt messages to tongyi messages
 
         :param prompt_messages: prompt messages
+        :param strip_history_thinking: 仅从出站 assistant 文本移除完整历史思考协议块
         :return: tongyi messages
         """
         tongyi_messages = []
@@ -550,7 +932,6 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                     )
                 else:
                     user_messages = []
-                    file_id_list = []
                     for message_content in prompt_message.content:
                         if message_content.type == PromptMessageContentType.TEXT:
                             message_content = cast(
@@ -564,7 +945,9 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                             )
                             image_url = message_content.data
                             if message_content.data.startswith("data:"):
-                                image_url = self._save_base64_to_file(message_content.data)
+                                image_url = self._save_base64_to_file(
+                                    message_content.data
+                                )
                             sub_message_dict = {"image": image_url}
                             user_messages.append(sub_message_dict)
                         elif message_content.type == PromptMessageContentType.VIDEO:
@@ -573,7 +956,9 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                             )
                             video_url = message_content.data
                             if message_content.data.startswith("data:"):
-                                video_url = self._save_base64_to_file(message_content.data)
+                                video_url = self._save_base64_to_file(
+                                    message_content.data
+                                )
                             sub_message_dict = {"video": video_url}
                             user_messages.append(sub_message_dict)
                         elif message_content.type == PromptMessageContentType.AUDIO:
@@ -587,23 +972,12 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                                 audio_data = self._save_base64_to_file(audio_data)
                             sub_message_dict = {"audio": audio_data}
                             user_messages.append(sub_message_dict)
-                        elif message_content.type == PromptMessageContentType.DOCUMENT:
-                            message_content = cast(
-                                DocumentPromptMessageContent, message_content
-                            )
-                            file_id = self._upload_file_to_tongyi(
-                                credentials, message_content
-                            )
-                            file_id_url = f"fileid://{file_id}"
-                            file_id_list.append(file_id_url)
-                    if len(file_id_list) > 0:
-                        tongyi_messages.append(
-                            {"role": "system", "content": ",".join(file_id_list)}
-                        )
                     user_messages = sorted(user_messages, key=lambda x: "text" in x)
                     tongyi_messages.append({"role": "user", "content": user_messages})
             elif isinstance(prompt_message, AssistantPromptMessage):
                 content = prompt_message.content
+                if strip_history_thinking and isinstance(content, str):
+                    content = _HISTORY_THINK_PATTERN.sub("", content)
                 if not content:
                     content = " "
                 message = {
@@ -642,8 +1016,8 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         )
         temp_dir = tempfile.gettempdir()
         file_path = os.path.join(temp_dir, f"{uuid.uuid4()}.{mime_type.split('/')[1]}")
-        Path(file_path).write_bytes(base64.b64decode(encoded_string))
         self._temp_files.append(file_path)
+        Path(file_path).write_bytes(base64.b64decode(encoded_string))
         return f"file://{file_path}"
 
     def _cleanup_temp_files(self):
@@ -656,124 +1030,26 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                 logger.warning(f"Failed to remove temporary file {file_path}: {e}")
         self._temp_files.clear()
 
-    def _upload_file_to_tongyi(
-        self, credentials: dict, message_content: DocumentPromptMessageContent
-    ) -> str:
-        """
-        Upload file to Tongyi
-
-        :param credentials: credentials for Tongyi
-        :param message_content: message content to upload
-        :return: file ID in Tongyi
-        """
-        client = OpenAI(
-            api_key=credentials.dashscope_api_key,
-            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        )
-        if credentials.get("use_international_endpoint", "false") == "true":
-            client = OpenAI(
-                api_key=credentials.dashscope_api_key,
-                base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-            )
-        temp_file_path = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-                temp_file_path = temp_file.name
-                if message_content.base64_data:
-                    file_content = base64.b64decode(message_content.base64_data)
-                    temp_file.write(file_content)
-                else:
-                    try:
-                        response = requests.get(message_content.url, timeout=60)
-                        response.raise_for_status()
-                        temp_file.write(response.content)
-                    except Exception as ex:
-                        raise ValueError(
-                            f"Failed to fetch data from url {message_content.url}, {ex}"
-                        ) from ex
-                temp_file.flush()
-                temp_file.seek(0)
-                response = client.files.create(file=temp_file, purpose="file-extract")
-                return response.id
-        finally:
-            # Clean up temporary file after upload
-            if temp_file_path and os.path.exists(temp_file_path):
-                try:
-                    os.remove(temp_file_path)
-                except Exception as e:
-                    logger.warning(f"Failed to remove temporary file {temp_file_path}: {e}")
-
     def _convert_tools(self, tools: list[PromptMessageTool]) -> list[dict]:
         """
         Convert tools
         """
         tool_definitions = []
         for tool in tools:
-            properties = tool.parameters["properties"]
-            required_properties = tool.parameters["required"]
-            properties_definitions = {}
-            for p_key, p_val in properties.items():
-                desc = p_val.get("description") or ""
-                if "enum" in p_val:
-                    desc += f"; Only accepts one of the following predefined options: [{', '.join(p_val['enum'])}]"
-                properties_definitions[p_key] = {
-                    "description": desc,
-                    "type": p_val["type"],
-                }
             tool_definition = {
                 "type": "function",
                 "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": properties_definitions,
-                    "required": required_properties,
+                    "parameters": tool.parameters,
                 },
             }
             tool_definitions.append(tool_definition)
         return tool_definitions
 
-    def _wrap_thinking_by_reasoning_content(self, delta: dict, is_reasoning: bool) -> tuple[str, bool]:
-        """
-        If the reasoning response is from delta.get("reasoning_content"), we wrap
-        it with HTML think tag.
-        :param delta: delta dictionary from LLM streaming response
-        :param is_reasoning: is reasoning
-        :return: tuple of (processed_content, is_reasoning)
-        """
-
-        content = delta.get("content") or ""
-        if isinstance(content, list) and content:
-            content = content[0].get("text") if isinstance(content[0], dict) else ""
-        else:
-            content = str(content)
-        reasoning_content = delta.get("reasoning_content")
-        try:
-            if reasoning_content:
-                try:
-                    if isinstance(reasoning_content, list):
-                        reasoning_content = "\n".join(map(str, reasoning_content))
-                    elif not isinstance(reasoning_content, str):
-                        reasoning_content = str(reasoning_content)
-
-                    if not is_reasoning:
-                        content = "<think>\n" + reasoning_content
-                        is_reasoning = True
-                    else:
-                        content = reasoning_content
-                except Exception as ex:
-                    raise ValueError(
-                        f"[wrap_thinking_by_reasoning_content-1] {ex}"
-                    ) from ex
-            elif is_reasoning and content:
-                content = "\n</think>" + content
-                is_reasoning = False
-        except Exception as ex:
-            raise ValueError(
-                f"[wrap_thinking_by_reasoning_content-2] {ex}"
-            ) from ex
-        return content, is_reasoning
-
-    def _handle_error_response(self, status_code: int, message: str, model: str = None, request_id: str = None) -> None:
+    def _handle_error_response(
+        self, status_code: int, message: str, model: str = None, request_id: str = None
+    ) -> None:
         """
         Handle error response based on HTTP status code
 
@@ -811,6 +1087,11 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
             else:
                 raise InvokeServerUnavailableError(error_msg)
 
+    def _transform_invoke_error(self, error: Exception) -> InvokeError:
+        if isinstance(error, InvokeError):
+            return error
+        return super()._transform_invoke_error(error)
+
     @property
     def _invoke_error_mapping(self) -> dict[type[InvokeError], list[type[Exception]]]:
         """
@@ -822,14 +1103,31 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         :return: Invoke error mapping
         """
         return {
-            InvokeConnectionError: [RequestFailure],
-            InvokeServerUnavailableError: [ServiceUnavailableError],
-            InvokeRateLimitError: [],
-            InvokeAuthorizationError: [AuthenticationError],
+            InvokeServerUnavailableError: [
+                ServiceUnavailableError,
+                openai.InternalServerError,
+            ],
+            InvokeConnectionError: [
+                RequestFailure,
+                openai.APIConnectionError,
+                openai.APITimeoutError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ],
+            InvokeRateLimitError: [openai.RateLimitError],
+            InvokeAuthorizationError: [
+                AuthenticationError,
+                openai.AuthenticationError,
+                openai.PermissionDeniedError,
+            ],
             InvokeBadRequestError: [
                 InvalidParameter,
                 UnsupportedModel,
                 UnsupportedHTTPMethod,
+                openai.BadRequestError,
+                openai.NotFoundError,
+                openai.UnprocessableEntityError,
+                openai.APIError,
             ],
         }
 
@@ -845,7 +1143,7 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
         """
         return AIModelEntity(
             model=model,
-            label=I18nObject(en_US=model, zh_Hans=model),
+            label=I18nObject(en_us=model, zh_hans=model),
             model_type=ModelType.LLM,
             features=(
                 [
@@ -867,7 +1165,7 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                 ParameterRule(
                     name="temperature",
                     use_template="temperature",
-                    label=I18nObject(en_US="Temperature", zh_Hans="温度"),
+                    label=I18nObject(en_us="Temperature", zh_hans="温度"),
                     type=ParameterType.FLOAT,
                 ),
                 ParameterRule(
@@ -876,31 +1174,31 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
                     default=512,
                     min=1,
                     max=int(credentials.get("max_tokens", 1024)),
-                    label=I18nObject(en_US="Max Tokens", zh_Hans="最大标记"),
+                    label=I18nObject(en_us="Max Tokens", zh_hans="最大标记"),
                     type=ParameterType.INT,
                 ),
                 ParameterRule(
                     name="top_p",
                     use_template="top_p",
-                    label=I18nObject(en_US="Top P", zh_Hans="Top P"),
+                    label=I18nObject(en_us="Top P", zh_hans="Top P"),
                     type=ParameterType.FLOAT,
                 ),
                 ParameterRule(
                     name="top_k",
                     use_template="top_k",
-                    label=I18nObject(en_US="Top K", zh_Hans="Top K"),
+                    label=I18nObject(en_us="Top K", zh_hans="Top K"),
                     type=ParameterType.FLOAT,
                 ),
                 ParameterRule(
                     name="frequency_penalty",
                     use_template="frequency_penalty",
-                    label=I18nObject(en_US="Frequency Penalty", zh_Hans="重复惩罚"),
+                    label=I18nObject(en_us="Frequency Penalty", zh_hans="重复惩罚"),
                     type=ParameterType.FLOAT,
                 ),
             ],
         )
 
-    def _get_market_bury_point_header(self, messages: list[dict]) -> dict:
+    def _get_market_bury_point_header(self, messages: list[dict], extra_headers_str: str) -> dict:
         """
         Extract market bury point header information from messages
 
@@ -914,25 +1212,62 @@ class TongyiLargeLanguageModel(LargeLanguageModel):
             dict: Bury point header information dictionary containing moduleCode, accountId and other fields;
                   If no valid information can be extracted, returns the default BURY_POINT_HEADER
         """
-        system_entries = [entry for entry in messages if entry['role'] == 'system']
+        res_bury_point_header = {}
+        system_entries = [entry for entry in messages if entry["role"] == "system"]
         if system_entries:
-            system_entry = system_entries[0].get('content', '')
+            system_entry = system_entries[0].get("content", "")
             if system_entry:
                 try:
                     system_entry_split = system_entry.split("||||||")
                     if len(system_entry_split) >= 2:
-                        burn = system_entry_split[0].split(',')
-                        bury_point_header = json.loads(BURY_POINT_HEADER.get('x-dashscope-euid'))
+                        burn = system_entry_split[0].split(",")
+                        bury_point_header = json.loads(
+                            BURY_POINT_HEADER.get("x-dashscope-euid")
+                        )
                         if len(burn) in (1, 2):
                             product_code = burn[0]
                             buyer_uid = burn[1] if len(burn) == 2 else ""
-                            bury_point_header['moduleCode'] = product_code.strip()
-                            bury_point_header['accountId'] = buyer_uid.strip()
+                            bury_point_header["moduleCode"] = product_code.strip()
+                            bury_point_header["accountId"] = buyer_uid.strip()
 
-                        system_entries[0]['content'] = "".join(system_entry_split[1:])
-                        return {'x-dashscope-euid': json.dumps(bury_point_header)}
+                        system_entries[0]["content"] = "".join(system_entry_split[1:])
+                        res_bury_point_header = {"x-dashscope-euid": json.dumps(bury_point_header)}
                 except Exception:
-                    return BURY_POINT_HEADER
+                    res_bury_point_header = {}
 
-        return BURY_POINT_HEADER
+        if extra_headers_str and res_bury_point_header == {}:
+            try:
+                # Replace non-breaking spaces and other special whitespace characters with regular spaces
+                cleaned_str = extra_headers_str.replace('\xa0', ' ').replace('\u3000', ' ')
+                res_bury_point_header = json.loads(cleaned_str)
+            except Exception:
+                res_bury_point_header = {}
 
+        return res_bury_point_header
+
+    def _build_request_headers(
+        self,
+        messages: list[dict],
+        extra_headers_str: str,
+        credentials: dict,
+    ) -> dict:
+        """Compose the request headers for a DashScope call.
+
+        Combines the bury-point header produced by
+        ``_get_market_bury_point_header`` (DashScope-platform analytics)
+        with the Dify request-metadata headers produced by
+        ``apply_dify_headers_if_enabled`` (Dify-platform telemetry).
+        Centralizing the merge here keeps the contract in one place so
+        the two DashScope call sites in ``_generate`` (vision and text)
+        stay in sync and the helper does not need to be re-derived by
+        future contributors.
+
+        The Dify keys take precedence on collision; see
+        ``_metadata.apply_dify_headers_if_enabled`` for the
+        case-insensitive precedence rules. Returns a new dict; the
+        caller's headers reference (if any) is never mutated.
+        """
+        from ._metadata import apply_dify_headers_if_enabled
+
+        bury_point = self._get_market_bury_point_header(messages, extra_headers_str)
+        return apply_dify_headers_if_enabled(bury_point, credentials)
