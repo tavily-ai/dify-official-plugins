@@ -16,19 +16,23 @@ help:
   url:
     en_US: https://azure.microsoft.com/en-us/products/ai-services/openai-service
 icon_large:
-  en_US: icon_l_en.png
+  en_US: icon.svg
+icon_large_dark:
+  en_US: icon-dark.svg
 icon_small:
-  en_US: icon_s_en.svg
+  en_US: icon.svg
+icon_small_dark:
+  en_US: icon-dark.svg
 label:
   en_US: Azure OpenAI Service Model
 model_credential_schema:
   credential_form_schemas:
     - label:
-        en_US: API Endpoint URL
-        zh_Hans: API 域名
+        en_US: API Base URL
+        zh_Hans: API Base URL
       placeholder:
-        en_US: "Enter your API Endpoint, eg: https://example.com/xxx"
-        zh_Hans: 在此输入您的 API 域名，如：https://example.com/xxx
+        en_US: "Enter your API Base URL, eg: https://example.com/xxx"
+        zh_Hans: 在此输入您的 API Base URL，如：https://example.com/xxx
       required: true
       type: text-input
       variable: openai_api_base
@@ -102,6 +106,9 @@ model_credential_schema:
     - label:
         en_US: API Version
         zh_Hans: API 版本
+      help:
+        en_US: Optional when your API Base URL already ends with /openai/v1. Non-v1 Azure endpoints fall back to the default API version (2025-04-01-preview) if left empty. Older dated versions are deprecated by Azure and no longer support modern models (gpt-5/codex require the Responses API, available from 2025-03-01-preview); prefer the versionless /openai/v1 endpoint. Upgrading this plugin changes the effective version for configurations that leave this field empty; if your Azure resource or gateway (e.g. API Management) does not serve 2025-04-01-preview, pin an explicitly supported version below.
+        zh_Hans: 当 API Base URL 已经以 /openai/v1 结尾时，此项可留空。非 v1 的 Azure endpoint 若留空，会使用默认 API 版本（2025-04-01-preview）。Azure 已弃用较旧的日期版本——现代模型（gpt-5/codex 需要自 2025-03-01-preview 起可用的 Responses API）无法在旧版本上运行；建议优先使用无版本的 /openai/v1 端点。注意：升级本插件会改变留空此字段的配置所实际使用的版本；如果您的 Azure 资源或网关（如 API Management）不支持 2025-04-01-preview，请在下方显式选择受支持的版本。
       options:
         - label:
             en_US: 2025-04-01-preview
@@ -155,11 +162,30 @@ model_credential_schema:
             en_US: "2024-10-21"
           value: "2024-10-21"
       placeholder:
-        en_US: Select your API Version here
-        zh_Hans: 在此选择您的 API 版本
-      required: true
+        en_US: Select an API Version if you are not using /openai/v1
+        zh_Hans: 若未使用 /openai/v1，请在此选择 API 版本
+      required: false
       type: select
       variable: openai_api_version
+    - label:
+        en_US: Enable request metadata (optional)
+        zh_Hans: 启用请求元数据（可选）
+      options:
+        - label:
+            en_US: Enabled
+            zh_Hans: 已启用
+          value: enabled
+        - label:
+            en_US: Disabled
+            zh_Hans: 已禁用
+          value: disabled
+      required: false
+      type: select
+      variable: enable_request_metadata
+      default: disabled
+      help:
+        en_US: "When enabled, attaches dify_app_id and dify_source as metadata on both the Chat Completions and Responses routes, AND sets store=true so the metadata is recorded in Stored Completions (required by Azure OpenAI API: metadata is only accepted when store is true). Requires an API Version of 2024-10-01-preview or newer, or a versionless /openai/v1 endpoint; on older versions the metadata is skipped rather than failing the request. Requests and responses are persisted on your Azure OpenAI resource — same data-storage context as Azure OpenAI's standard logging; data does not leave Azure and is not used to train foundation models. See: https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy Default disabled."
+        zh_Hans: 启用后，在 Chat Completions 和 Responses 两条路由的调用中附加 dify_app_id 和 dify_source 作为 metadata，同时设置 store=true 以便 metadata 被记录到 Stored Completions（Azure OpenAI API 要求：仅当 store 为 true 时才接受 metadata）。需要 API 版本为 2024-10-01-preview 或更新，或使用无版本的 /openai/v1 端点；在更旧的版本上会跳过 metadata 而不会导致请求失败。请求和响应会保存在您的 Azure OpenAI 资源中 —— 与 Azure OpenAI 标准日志记录相同的数据存储上下文；数据不会离开 Azure，也不会用于训练基础模型。默认禁用。
     - label:
         en_US: Base Model
         zh_Hans: 基础模型
@@ -236,6 +262,96 @@ model_credential_schema:
             - value: llm
               variable: __model_type
           value: gpt-5.2-chat
+        - label:
+            en_US: gpt-5.2-codex
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.2-codex
+        - label:
+            en_US: gpt-5.3-chat
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.3-chat
+        - label:
+            en_US: gpt-5.3-codex
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.3-codex
+        - label:
+            en_US: gpt-5.4
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.4
+        - label:
+            en_US: gpt-5.4-mini
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.4-mini
+        - label:
+            en_US: gpt-5.4-nano
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.4-nano
+        - label:
+            en_US: gpt-5.4-pro
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.4-pro
+        - label:
+            en_US: gpt-5.5
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.5
+        - label:
+            en_US: gpt-5.6-sol
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.6-sol
+        - label:
+            en_US: gpt-5.6-terra
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.6-terra
+        - label:
+            en_US: gpt-5.6-luna
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-5.6-luna
+        - label:
+            en_US: gpt-6.1-sol
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-6.1-sol
+        - label:
+            en_US: gpt-6-astra
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-6-astra
+        - label:
+            en_US: gpt-6-sol
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-6-sol
+        - label:
+            en_US: gpt-6-luna
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: gpt-6-luna
         - label:
             en_US: gpt-35-turbo
           show_on:
@@ -429,6 +545,12 @@ model_credential_schema:
               variable: __model_type
           value: text-embedding-3-large
         - label:
+            en_US: gpt-transcribe
+          show_on:
+            - value: speech2text
+              variable: __model_type
+          value: gpt-transcribe
+        - label:
             en_US: whisper-1
           show_on:
             - value: speech2text
@@ -447,6 +569,12 @@ model_credential_schema:
               variable: __model_type
           value: gpt-4o-mini-transcribe
         - label:
+            en_US: gpt-4o-transcribe-diarize
+          show_on:
+            - value: speech2text
+              variable: __model_type
+          value: gpt-4o-transcribe-diarize
+        - label:
             en_US: tts-1
           show_on:
             - value: tts
@@ -464,12 +592,57 @@ model_credential_schema:
             - value: tts
               variable: __model_type
           value: gpt-4o-mini-tts
+        - label:
+            en_US: Custom
+            zh_Hans: 自定义
+          show_on:
+            - value: llm
+              variable: __model_type
+          value: Custom
       placeholder:
         en_US: Enter your model version
         zh_Hans: 在此输入您的模型版本
       required: true
       type: select
       variable: base_model_name
+    - label:
+        en_US: Custom Base Model
+        zh_Hans: 自定义基础模型
+      placeholder:
+        en_US: Enter the underlying base model family (e.g. gpt-6, gpt-5.5)
+        zh_Hans: 输入底层基础模型系列（例如 gpt-6、gpt-5.5）
+      required: true
+      type: text-input
+      variable: custom_base_model_name
+      show_on:
+        - variable: base_model_name
+          value: Custom
+    - default: '128000'
+      label:
+        en_US: Model Context Size
+        zh_Hans: 模型上下文长度
+      placeholder:
+        en_US: Enter your Model Context Size
+        zh_Hans: 输入模型上下文长度
+      required: false
+      type: text-input
+      variable: context_size
+      show_on:
+        - variable: base_model_name
+          value: Custom
+    - default: '16384'
+      label:
+        en_US: Upper Bound for Max Tokens
+        zh_Hans: 最大 token 上限
+      placeholder:
+        en_US: Enter the max output token bound for this model
+        zh_Hans: 输入该模型的最大输出 token 上限
+      required: false
+      type: text-input
+      variable: max_tokens
+      show_on:
+        - variable: base_model_name
+          value: Custom
   model:
     label:
       en_US: Deployment Name

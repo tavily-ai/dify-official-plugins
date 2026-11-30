@@ -5,10 +5,11 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 
-# uv pip compile pyproject.toml -o ./requirements.txt
 dependencies = [
-    "dify_plugin>=0.3.0,<0.4.0",
-    "yfinance==0.2.62",
+    "dify_plugin==0.10.2",
+    "requests>=2.34.2",
+    "yfinance>=1.7.0",
+    "curl-cffi>=0.17.0",
 ]
 
 # uv run black . -C -l 100 && uv run ruff check --fix

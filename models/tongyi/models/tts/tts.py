@@ -1,13 +1,91 @@
+import io
 import threading
+import wave
 from queue import Queue
-from typing import Any, Optional
-from dashscope import SpeechSynthesizer
-from dashscope.api_entities.dashscope_response import SpeechSynthesisResponse
-from dashscope.audio.tts import ResultCallback, SpeechSynthesisResult
-from dify_plugin.errors.model import CredentialsValidateFailedError, InvokeBadRequestError
+from typing import Any
+from urllib.request import urlopen
+
+from dashscope import MultiModalConversation
+from dify_plugin.errors.model import (
+    CredentialsValidateFailedError,
+    InvokeBadRequestError,
+    InvokeError,
+)
 from dify_plugin.interfaces.model.tts_model import TTSModel
-from models._common import _CommonTongyi, get_ws_base_address
-from ..constant import BURY_POINT_HEADER
+from models._common import _CommonTongyi, get_http_base_address
+
+# DashScope writes int32 placeholder sizes into the RIFF and data chunk headers of
+# its streaming WAVE output because the real length is unknown while the stream is
+# still being written. Any declared size at or above this threshold is such a
+# placeholder and must not be read as a truncation signal.
+_STREAMING_WAV_PLACEHOLDER_BYTES = 0x7F000000
+
+
+def _is_streaming_wav_placeholder(declared_bytes: int) -> bool:
+    """Whether a WAVE size field belongs to DashScope's streaming placeholder family."""
+    return declared_bytes >= _STREAMING_WAV_PLACEHOLDER_BYTES
+
+
+def merge_wav_segments(segments: list[bytes]) -> bytes:
+    """Join compatible PCM WAVE files into one valid WAVE container.
+
+    DashScope returns one standalone WAVE file for each sentence when input is
+    split at the provider word limit. Concatenating those containers produces a
+    corrupt file; rebuilding one header around the combined PCM frames keeps
+    long TTS output playable by browsers and API consumers.
+
+    DashScope streams those WAVE containers with int32 placeholder sizes in the
+    RIFF and data headers, so the declared frame count is meaningless; frames are
+    taken from the bytes actually present in each segment.
+    """
+    if not segments:
+        raise InvokeBadRequestError("No audio data returned by DashScope")
+
+    output = io.BytesIO()
+    expected_format: tuple[int, int, int, str] | None = None
+    try:
+        with wave.open(output, "wb") as writer:
+            for index, segment in enumerate(segments, start=1):
+                with wave.open(io.BytesIO(segment), "rb") as reader:
+                    format_ = (
+                        reader.getnchannels(),
+                        reader.getsampwidth(),
+                        reader.getframerate(),
+                        reader.getcomptype(),
+                    )
+                    if format_[3] != "NONE":
+                        raise InvokeBadRequestError(
+                            f"DashScope returned unsupported compressed WAVE segment {index}"
+                        )
+                    if expected_format is None:
+                        expected_format = format_
+                        writer.setnchannels(format_[0])
+                        writer.setsampwidth(format_[1])
+                        writer.setframerate(format_[2])
+                        writer.setcomptype(format_[3], "not compressed")
+                    elif format_ != expected_format:
+                        raise InvokeBadRequestError(
+                            "DashScope returned WAVE segments with incompatible audio formats"
+                        )
+
+                    frame_count = reader.getnframes()
+                    frames = reader.readframes(frame_count)
+                    expected_frame_bytes = frame_count * reader.getnchannels() * reader.getsampwidth()
+                    if len(frames) != expected_frame_bytes:
+                        if not _is_streaming_wav_placeholder(expected_frame_bytes):
+                            raise InvokeBadRequestError(f"DashScope returned truncated WAVE segment {index}")
+                        # The declared length is a streaming placeholder, so the payload
+                        # length is the truth; drop a trailing partial frame if any.
+                        block_align = reader.getnchannels() * reader.getsampwidth()
+                        frames = frames[: len(frames) - len(frames) % block_align]
+                        if not frames:
+                            raise InvokeBadRequestError(f"DashScope returned truncated WAVE segment {index}")
+                    writer.writeframes(frames)
+    except (EOFError, wave.Error) as ex:
+        raise InvokeBadRequestError(f"DashScope returned an invalid WAVE segment: {ex}") from ex
+
+    return output.getvalue()
+
 
 class TongyiText2SpeechModel(_CommonTongyi, TTSModel):
     """
@@ -15,7 +93,13 @@ class TongyiText2SpeechModel(_CommonTongyi, TTSModel):
     """
 
     def _invoke(
-        self, model: str, tenant_id: str, credentials: dict, content_text: str, voice: str, user: Optional[str] = None
+        self,
+        model: str,
+        tenant_id: str,
+        credentials: dict,
+        content_text: str,
+        voice: str,
+        user: str | None = None,
     ) -> Any:
         """
         _invoke text2speech model
@@ -32,9 +116,13 @@ class TongyiText2SpeechModel(_CommonTongyi, TTSModel):
             d["value"] for d in self.get_tts_model_voices(model=model, credentials=credentials)
         ]:
             voice = self._get_model_default_voice(model, credentials)
-        return self._tts_invoke_streaming(model=model, credentials=credentials, content_text=content_text, voice=voice)
+        return self._tts_invoke_streaming(
+            model=model, credentials=credentials, content_text=content_text, voice=voice
+        )
 
-    def validate_credentials(self, model: str, credentials: dict, user: Optional[str] = None) -> None:
+    def validate_credentials(
+        self, model: str, credentials: dict, user: str | None = None
+    ) -> None:
         """
         validate credentials text2speech model
 
@@ -53,7 +141,9 @@ class TongyiText2SpeechModel(_CommonTongyi, TTSModel):
         except Exception as ex:
             raise CredentialsValidateFailedError(str(ex))
 
-    def _tts_invoke_streaming(self, model: str, credentials: dict, content_text: str, voice: str) -> Any:
+    def _tts_invoke_streaming(
+        self, model: str, credentials: dict, content_text: str, voice: str
+    ) -> Any:
         """
         _tts_invoke_streaming text2speech model
 
@@ -64,95 +154,85 @@ class TongyiText2SpeechModel(_CommonTongyi, TTSModel):
         :return: text translated to audio file
         """
         word_limit = self._get_model_word_limit(model, credentials)
-        audio_type = self._get_model_audio_type(model, credentials)
-        ws_base_address = get_ws_base_address(credentials)
+        http_base_address = get_http_base_address(credentials)
         try:
             audio_queue: Queue = Queue()
-            callback = Callback(queue=audio_queue)
+            error_queue: Queue = Queue()
 
-            def invoke_remote(content, v, api_key, cb, at, wl, base_address):
-                if len(content) < word_limit:
-                    sentences = [content]
-                else:
-                    sentences = list(self._split_text_into_sentences(org_text=content, max_length=wl))
-                for sentence in sentences:
-                    SpeechSynthesizer.call(
-                        model=v,
-                        sample_rate=16000,
-                        api_key=api_key,
-                        text=sentence.strip(),
-                        callback=cb,
-                        format=at,
-                        word_timestamp_enabled=True,
-                        phoneme_timestamp_enabled=True,
-                        base_address=base_address,
-                    )
+            def invoke_remote(content, m, api_key, wl, base_address):
+                try:
+                    audio_segments: list[bytes] = []
+                    if len(content) < wl:
+                        sentences = [content]
+                    else:
+                        sentences = list(
+                            self._split_text_into_sentences(org_text=content, max_length=wl)
+                        )
+                    for sentence in sentences:
+                        response_stream = MultiModalConversation.call(
+                            model=m,
+                            api_key=api_key,
+                            text=sentence.strip(),
+                            voice=voice,
+                            stream=True,
+                            base_address=base_address,
+                        )
+                        audio_url: str | None = None
+                        for chunk in response_stream:
+                            if chunk.status_code != 200:
+                                error_msg = chunk.message or f"API error: {chunk.status_code}"
+                                error_queue.put(InvokeBadRequestError(error_msg))
+                                audio_queue.put(None)
+                                return
+                            audio = getattr(getattr(chunk, "output", None), "audio", None)
+                            if audio:
+                                audio_url = audio.get("url") or audio_url
+                        if not audio_url:
+                            error_queue.put(InvokeBadRequestError("No audio URL in response"))
+                            audio_queue.put(None)
+                            return
+                        try:
+                            with urlopen(audio_url, timeout=30) as response:
+                                audio_data = response.read()
+                            audio_segments.append(audio_data)
+                        except Exception as e:
+                            error_queue.put(InvokeBadRequestError(f"Failed to download audio: {e!s}"))
+                            audio_queue.put(None)
+                            return
+                    audio_queue.put(merge_wav_segments(audio_segments))
+                    audio_queue.put(None)
+                except Exception as e:
+                    error_queue.put(self._map_invoke_error(e))
+                    audio_queue.put(None)
 
             threading.Thread(
                 target=invoke_remote,
                 args=(
                     content_text,
-                    voice,
+                    model,
                     credentials.get("dashscope_api_key"),
-                    callback,
-                    audio_type,
                     word_limit,
-                    ws_base_address,
+                    http_base_address,
                 ),
+                daemon=True,
             ).start()
             while True:
                 audio = audio_queue.get()
                 if audio is None:
+                    if not error_queue.empty():
+                        error = error_queue.get()
+                        if error:
+                            raise error
                     break
                 yield audio
+        except InvokeError:
+            raise
         except Exception as ex:
             raise InvokeBadRequestError(str(ex))
 
-    @staticmethod
-    def _process_sentence(sentence: str, credentials: dict, voice: str, audio_type: str):
-        """
-        _tts_invoke Tongyi text2speech model api
-
-        :param credentials: model credentials
-        :param sentence: text content to be translated
-        :param voice: model timbre
-        :param audio_type: audio file type
-        :return: text translated to audio file
-        """
-        ws_base_address = get_ws_base_address(credentials)
-        response = SpeechSynthesizer.call(
-            model=voice,
-            sample_rate=48000,
-            api_key=credentials.get("dashscope_api_key"),
-            text=sentence.strip(),
-            headers=BURY_POINT_HEADER,
-            format=audio_type,
-            base_address=ws_base_address,
-        )
-        if isinstance(response.get_audio_data(), bytes):
-            return response.get_audio_data()
-
-
-class Callback(ResultCallback):
-    def __init__(self, queue: Queue):
-        self._queue = queue
-
-    def on_open(self):
-        pass
-
-    def on_complete(self):
-        self._queue.put(None)
-        self._queue.task_done()
-
-    def on_error(self, response: SpeechSynthesisResponse):
-        self._queue.put(None)
-        self._queue.task_done()
-
-    def on_close(self):
-        self._queue.put(None)
-        self._queue.task_done()
-
-    def on_event(self, result: SpeechSynthesisResult):
-        ad = result.get_audio_frame()
-        if ad:
-            self._queue.put(ad)
+    def _map_invoke_error(self, error: Exception) -> InvokeError:
+        error_mapping = self._invoke_error_mapping
+        for invoke_error_type, dashscope_errors in error_mapping.items():
+            if isinstance(error, tuple(dashscope_errors)):
+                return invoke_error_type(str(error))
+        return InvokeBadRequestError(str(error))

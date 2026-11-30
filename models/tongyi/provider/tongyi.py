@@ -5,6 +5,12 @@ from dify_plugin import ModelProvider
 
 logger = logging.getLogger(__name__)
 
+# Use a current model available in both Beijing and Singapore. Qwen-Turbo
+# was retired on 2026-10-10; validating against it rejects otherwise valid keys.
+# https://help.aliyun.com/zh/model-studio/qwen3-8-flash
+# Keys restricted to another model can still override `validate_model`.
+DEFAULT_VALIDATE_MODEL = "qwen3.8-flash"
+
 
 class TongyiProvider(ModelProvider):
     def validate_provider_credentials(self, credentials: dict) -> None:
@@ -22,9 +28,14 @@ class TongyiProvider(ModelProvider):
                 model_instance = model_obj(model_schemas=self.provider_schema.models)
             else:
                 model_instance = model_obj
-            model_instance.validate_credentials(model="qwen-flash", credentials=credentials)
+            validate_model = credentials.get("validate_model") or DEFAULT_VALIDATE_MODEL
+            model_instance.validate_credentials(
+                model=validate_model, credentials=credentials
+            )
         except CredentialsValidateFailedError as ex:
             raise ex
         except Exception as ex:
-            logger.exception(f"{self.get_provider_schema().provider} credentials validate failed")
+            logger.exception(
+                f"{self.get_provider_schema().provider} credentials validate failed"
+            )
             raise ex

@@ -1,498 +1,269 @@
-# Outlook Plugin for Dify
-
-**Author:** langgenius
-**Version:** 0.0.3
-**Type:** Plugin
-
----
-
-## English Version
-
-### Description
-This plugin uses OAuth 2.0 authorization code flow for secure authentication with Microsoft Outlook. Users authenticate directly with their Microsoft account, providing secure access to their Outlook emails without sharing application credentials.
-
-### Features
-- List messages from your Outlook inbox or other folders
-- Get detailed information about specific messages
-- Send new email messages (via draft and send flow)
-- Create draft emails
-- List draft emails
-- Add attachments to draft emails
-- Set the priority/importance of an email
-- Flag emails for follow-up
-- Search and filter messages
-
-### Available Tools
-| Tool Name                | Description |
-|------------------------- |-------------|
-| list_messages            | List messages from your Outlook inbox or other folders. Supports filtering, search, and pagination. |
-| get_message              | Get detailed information about a specific email message, including content, attachments, and metadata. |
-| draft_email              | Create a draft email in Outlook. Supports to/cc/bcc, subject, body (text or HTML), and importance. |
-| list_draft_emails        | List your draft emails. Supports filtering, search, and attachment info. |
-| send_message             | Send a draft email message. Requires a draft ID from the draft_email tool. |
-| add_attachment_to_draft  | Add a file attachment to an existing draft email. |
-| prioritize_email         | Set the priority level (low, normal, high) of an email message. |
-| flag_email               | Flag an email message for follow-up, with optional due date and message. |
-
-### Installation
-
-#### Step 1: Create an Azure AD Application
-1. Go to Azure Portal > App Registrations
-2. Create a new registration
-   ![](./_assets/readme1.png)
-3. Create a client secret
-   ![](./_assets/readme3.png)
-4. Note down the client ID, client secret, and tenant ID
-   
-   > **Note**: If you're not an enterprise user, you can leave Tenant ID blank.
-   ![](./_assets/readme4.png)
-
-#### Step 2: Install the Plugin in Dify
-1. Go to your Dify workspace
-2. Navigate to Tools > Plugins
-3. Click "Add Plugin"
-4. Select this Outlook plugin
-5. **IMPORTANT: Click the config button besides "Use OAuth Authorization" config button first**
-   ![](./_assets/readme5.png)
-6. After OAuth setup, enter your Azure AD credentials:
-   - Client ID
-   - Client Secret
-   - Tenant ID (leave blank if not an enterprise user)
-
-7. Copy the redirect URI from the OAuth Client Settings dialog:
-   - Look for the redirect URI with a copy icon in the dialog
-   - Click the copy icon to copy the exact URL
-   - Use this URL when configuring your Azure AD app registration's redirect URI
-   ![](./_assets/readme6.png)
-
-#### Step 3: Configure OAuth Settings
-1. In your Azure AD app registration, go to "Authentication"
-2. Select "Web" as the platform type
-3. Add the redirect URI we just copied
-4. Enable "Access tokens" and "ID tokens" under "Implicit grant and hybrid flows"
-![](./_assets/readme7.png)
-
-### OAuth Authorization Flow
-
-#### Before Entering Credentials:
-1. **Click "Use OAuth Authorization"** - This sets up the OAuth flow
-2. **Complete the Microsoft login** - You'll be redirected to Microsoft to authenticate
-3. **Grant permissions** - Allow the app to access your Outlook emails
-4. **Return to Dify** - You'll be redirected back with an access token
-
-#### After OAuth Setup:
-1. Enter your Azure AD application credentials (Client ID, Client Secret, Tenant ID)
-2. The plugin will use the OAuth access token for all API calls
-3. No need to manage user credentials - authentication is handled securely through Microsoft
-
-### Usage Examples
-
-#### List Messages
-```
-List the last 10 messages from my inbox
-```
-
-#### Search Messages
-```
-Find emails from john@example.com in my inbox
-```
-
-#### Read Message
-```
-Get the details of message with ID abc123
-```
-
-#### Create Draft
-```
-Create a draft email to jane@example.com with subject "Hello" and body "Hi Jane!"
-```
-
-#### List Drafts
-```
-List my draft emails
-```
-
-#### Add Attachment to Draft
-```
-Add file report.pdf to draft with ID draft123
-```
-
-#### Send Message
-```
-Send the draft with ID draft123
-```
-
-#### Set Priority
-```
-Set the priority of message with ID abc123 to high
-```
-
-#### Flag Message
-```
-Flag message with ID abc123 for follow-up in 2 days with message "Review required"
-```
-
-### Configuration
-The plugin requires the following Microsoft Graph API permissions:
-- Mail.Read: For reading emails
-- Mail.Send: For sending emails
-- Mail.ReadWrite: For updating email properties (flags, priority)
-
-### Security Benefits
-- **No shared credentials**: Users authenticate directly with Microsoft
-- **Secure token management**: Access tokens are handled securely by Dify
-- **User-specific access**: Each user accesses only their own emails
-- **Automatic token refresh**: OAuth handles token expiration automatically
-
-### Troubleshooting
-
-#### OAuth Issues:
-1. **"Use OAuth Authorization" not working:**
-   - Ensure your Azure AD app has the correct redirect URI
-   - Check that OAuth is properly configured in Azure AD
-
-2. **Authentication fails:**
-   - Verify your Azure AD credentials are correct
-   - Check if your application has the required permissions
-   - Ensure your client secret hasn't expired
-
-3. **API Errors:**
-   - Check your internet connection
-   - Verify your Outlook account is accessible
-   - Ensure you have the necessary permissions
-
-#### Common Error Messages:
-- **"Id is malformed"**: The tool now handles URL encoding automatically
-- **"SearchWithOrderBy"**: Search and orderby parameters are now handled correctly
-- **"Access denied"**: Check that OAuth permissions are granted
-
----
-
-## 日本語版 (Japanese Version)
-
-### 説明
-このプラグインは、Microsoft Outlookとの安全な認証のためにOAuth 2.0認証コードフローを使用します。ユーザーはMicrosoftアカウントで直接認証し、アプリケーション認証情報を共有することなくOutlookメールに安全にアクセスできます。
-
-### 機能
-- Outlookの受信トレイやその他のフォルダーからメッセージを一覧表示
-- 特定のメッセージの詳細情報を取得
-- 新しいメールメッセージを送信（ドラフトと送信フロー経由）
-- ドラフトメールを作成
-- ドラフトメールを一覧表示
-- ドラフトメールに添付ファイルを追加
-- メールの優先度/重要度を設定
-- フォローアップ用にメールにフラグを設定
-- メッセージの検索とフィルタリング
-
-### 利用可能なツール
-| ツール名                | 説明 |
-|------------------------- |-------------|
-| list_messages            | Outlookの受信トレイやその他のフォルダーからメッセージを一覧表示。フィルタリング、検索、ページネーションをサポート。 |
-| get_message              | 特定のメールメッセージの詳細情報を取得。コンテンツ、添付ファイル、メタデータを含む。 |
-| draft_email              | Outlookでドラフトメールを作成。to/cc/bcc、件名、本文（テキストまたはHTML）、重要度をサポート。 |
-| list_draft_emails        | ドラフトメールを一覧表示。フィルタリング、検索、添付ファイル情報をサポート。 |
-| send_message             | ドラフトメールメッセージを送信。draft_emailツールからのドラフトIDが必要。 |
-| add_attachment_to_draft  | 既存のドラフトメールにファイル添付を追加。 |
-| prioritize_email         | メールメッセージの優先度レベル（低、通常、高）を設定。 |
-| flag_email               | フォローアップ用にメールメッセージにフラグを設定。オプションで期限とメッセージを設定可能。 |
-
-### インストール
-
-#### ステップ1: Azure ADアプリケーションを作成
-1. Azure Portal > アプリの登録に移動
-2. 新しい登録を作成
-   ![](./_assets/readme1.png)
-3. クライアントシークレットを作成
-   ![](./_assets/readme3.png)
-4. クライアントID、クライアントシークレット、テナントIDを記録
-   
-   > メモ: 企業ユーザーでない場合、テナントIDは空のままにできます。
-   ![](./_assets/readme4.png)
-
-#### ステップ2: Difyにプラグインをインストール
-1. Difyワークスペースに移動
-2. ツール > プラグインに移動
-3. 「プラグインを追加」をクリック
-4. このOutlookプラグインを選択
-5. **重要：「Use OAuth Authorization」設定ボタンの横の設定ボタンを最初にクリックしてください**
-   ![](./_assets/readme5.png)
-6. OAuth設定後、Azure AD認証情報を入力：
-   - クライアントID
-   - クライアントシークレット
-   - テナントID（企業ユーザーでない場合、空のままにできます）
-
-7. OAuthクライアント設定ダイアログからリダイレクトURIをコピー：
-   - ダイアログ内のコピーアイコンのあるリダイレクトURIを探す
-   - コピーアイコンをクリックして正確なURLをコピー
-   - このURLをAzure ADアプリ登録のリダイレクトURI設定で使用
-   ![](./_assets/readme6.png)
-
-#### ステップ3: OAuth設定を構成
-1. Azure ADアプリ登録で「認証」に移動
-2. プラットフォームタイプとして「Web」を選択
-3. コピーしたリダイレクトURIを追加
-4. 「暗黙的許可とハイブリッドフロー」で「アクセストークン」と「IDトークン」を有効化
-![](./_assets/readme7.png)
-
-### OAuth認証フロー
-
-#### 認証情報を入力する前：
-1. **「Use OAuth Authorization」をクリック** - OAuthフローを設定
-2. **Microsoftログインを完了** - Microsoftにリダイレクトされて認証
-3. **権限を許可** - アプリがOutlookメールにアクセスすることを許可
-4. **Difyに戻る** - アクセストークンと共にリダイレクトされる
-
-#### OAuth設定後：
-1. 输入您的Azure AD应用程序凭据（客户端ID、客户端密钥、租户ID）
-2. 插件将使用OAuth访问令牌进行所有API调用
-3. 无需管理用户凭据 - 认证通过Microsoft安全处理
-
-### 使用例
-
-#### メッセージを一覧表示
-```
-受信トレイから最新の10件のメッセージを一覧表示
-```
-
-#### メッセージを検索
-```
-受信トレイからjohn@example.comからのメールを検索
-```
-
-#### メッセージを読む
-```
-ID abc123のメッセージの詳細を取得
-```
-
-#### ドラフトを作成
-```
-jane@example.comに件名「Hello」、本文「Hi Jane!」でドラフトメールを作成
-```
-
-#### ドラフトを一覧表示
-```
-ドラフトメールを一覧表示
-```
-
-#### ドラフトに添付ファイルを追加
-```
-ID draft123のドラフトにファイルreport.pdfを添付
-```
-
-#### メッセージを送信
-```
-ID draft123のドラフトを送信
-```
-
-#### 優先度を設定
-```
-将ID为abc123的消息的优先级设置为高
-```
-
-#### 为消息设置标志
-```
-为ID为abc123的消息设置2天后跟进的标志，消息为"需要审查"
-```
-
-### 設定
-插件需要以下Microsoft Graph API权限：
-- Mail.Read：用于读取邮件
-- Mail.Send：用于发送邮件
-- Mail.ReadWrite：用于更新邮件属性（标志、优先级）
-
-### セキュリティの利点
-- **无共享凭据**：用户直接通过Microsoft认证
-- **安全令牌管理**：访问令牌由Dify安全处理
-- **用户特定访问**：每个用户只能访问自己的邮件
-- **自动令牌刷新**：OAuth自动处理令牌过期
-
-### トラブルシューティング
-
-#### OAuth问题：
-1. **"Use OAuth Authorization"不工作：**
-   - 确保Azure AD应用程序有正确的重定向URI
-   - 检查Azure AD中OAuth配置是否正确
-
-2. **认证失败：**
-   - 验证Azure AD凭据是否正确
-   - 检查应用程序是否有所需权限
-   - 确保客户端密钥未过期
-
-3. **API错误：**
-   - 检查互联网连接
-   - 验证Outlook账户是否可访问
-   - 确保有必要的权限
-
-#### 常见错误消息：
-- **"Id is malformed"**：工具现在自动处理URL编码
-- **"SearchWithOrderBy"**：搜索和orderby参数现在正确处理
-- **"Access denied"**：检查OAuth权限是否已授予
-
----
-
-## 中文版 (Chinese Version)
-
-### 描述
-此插件使用OAuth 2.0授权代码流程与Microsoft Outlook进行安全认证。用户直接通过Microsoft账户进行认证，无需共享应用程序凭据即可安全访问Outlook邮件。
-
-### 功能
-- 列出Outlook收件箱或其他文件夹中的消息
-- 获取特定消息的详细信息
-- 发送新邮件消息（通过草稿和发送流程）
-- 创建草稿邮件
-- 列出草稿邮件
-- 向草稿邮件添加附件
-- 设置邮件的优先级/重要性
-- 为邮件设置跟进标志
-- 搜索和过滤消息
-
-### 可用工具
-| 工具名称                | 描述 |
-|------------------------- |-------------|
-| list_messages            | 列出Outlook收件箱或其他文件夹中的消息。支持过滤、搜索和分页。 |
-| get_message              | 获取特定邮件消息的详细信息，包括内容、附件和元数据。 |
-| draft_email              | 在Outlook中创建草稿邮件。支持收件人/抄送/密送、主题、正文（文本或HTML）和重要性。 |
-| list_draft_emails        | 列出您的草稿邮件。支持过滤、搜索和附件信息。 |
-| send_message             | 发送草稿邮件消息。需要来自draft_email工具的草稿ID。 |
-| add_attachment_to_draft  | 向现有草稿邮件添加文件附件。 |
-| prioritize_email         | 设置邮件消息的优先级级别（低、正常、高）。 |
-| flag_email               | 为邮件消息设置跟进标志，可选择到期日期和消息。 |
-
-### 安装
-
-#### 步骤1：创建Azure AD应用程序
-1. 转到Azure Portal > 应用程序注册
-2. 创建新注册
-   ![](./_assets/readme1.png)
-3. 创建客户端密钥
-   ![](./_assets/readme3.png)
-4. 记录客户端ID、客户端密钥和租户ID
-   
-   > **备注**：如果不是企业用户，可留空租户ID。
-   ![](./_assets/readme4.png)
-
-#### 步骤2：在Dify中安装插件
-1. 转到您的Dify工作区
-2. 导航到工具 > 插件
-3. 点击"添加插件"
-4. 选择此Outlook插件
-5. **重要：首先点击"Use OAuth Authorization"配置按钮旁边的配置按钮**
-   ![](./_assets/readme5.png)
-6. OAuth设置后，输入您的Azure AD凭据：
-   - 客户端ID
-   - 客户端密钥
-   - 租户ID（如果不是企业用户，可留空）
-
-7. 从OAuth客户端设置对话框复制重定向URI：
-   - 在对话框中查找带有复制图标的重定向URI
-   - 点击复制图标复制确切的URL
-   - 在配置Azure AD应用程序注册的重定向URI时使用此URL
-   ![](./_assets/readme6.png)
-
-#### 步骤3：配置OAuth设置
-1. 在Azure AD应用程序注册中，转到"身份验证"
-2. 选择"Web"作为平台类型
-3. 添加我们刚才复制的重定向URI
-4. 在"隐式授权和混合流"下启用"访问令牌"和"ID令牌"
-![](./_assets/readme7.png)
-
-### OAuth授权流程
-
-#### 输入凭据之前：
-1. **点击"Use OAuth Authorization"** - 设置OAuth流程
-2. **完成Microsoft登录** - 您将被重定向到Microsoft进行认证
-3. **授予权限** - 允许应用程序访问您的Outlook邮件
-4. **返回Dify** - 您将带着访问令牌重定向回来
-
-#### OAuth设置后：
-1. 输入您的Azure AD应用程序凭据（客户端ID、客户端密钥、租户ID）
-2. 插件将使用OAuth访问令牌进行所有API调用
-3. 无需管理用户凭据 - 认证通过Microsoft安全处理
-
-### 使用示例
-
-#### 列出消息
-```
-列出收件箱中最近的10条消息
-```
-
-#### 搜索消息
-```
-在收件箱中查找来自john@example.com的邮件
-```
-
-#### 读取消息
-```
-获取ID为abc123的消息的详细信息
-```
-
-#### 创建草稿
-```
-向jane@example.com创建主题为"Hello"、正文为"Hi Jane!"的草稿邮件
-```
-
-#### 列出草稿
-```
-列出我的草稿邮件
-```
-
-#### 向草稿添加附件
-```
-向ID为draft123的草稿添加文件report.pdf
-```
-
-#### 发送消息
-```
-发送ID为draft123的草稿
-```
-
-#### 设置优先级
-```
-将ID为abc123的消息的优先级设置为高
-```
-
-#### 为消息设置标志
-```
-为ID为abc123的消息设置2天后跟进的标志，消息为"需要审查"
-```
-
-### 配置
-插件需要以下Microsoft Graph API权限：
-- Mail.Read：用于读取邮件
-- Mail.Send：用于发送邮件
-- Mail.ReadWrite：用于更新邮件属性（标志、优先级）
-
-### 安全优势
-- **无共享凭据**：用户直接通过Microsoft认证
-- **安全令牌管理**：访问令牌由Dify安全处理
-- **用户特定访问**：每个用户只能访问自己的邮件
-- **自动令牌刷新**：OAuth自动处理令牌过期
-
-### 故障排除
-
-#### OAuth问题：
-1. **"Use OAuth Authorization"不工作：**
-   - 确保Azure AD应用程序有正确的重定向URI
-   - 检查Azure AD中OAuth配置是否正确
-
-2. **认证失败：**
-   - 验证Azure AD凭据是否正确
-   - 检查应用程序是否有所需权限
-   - 确保客户端密钥未过期
-
-3. **API错误：**
-   - 检查互联网连接
-   - 验证Outlook账户是否可访问
-   - 确保有必要的权限
-
-#### 常见错误消息：
-- **"Id is malformed"**：工具现在自动处理URL编码
-- **"SearchWithOrderBy"**：搜索和orderby参数现在正确处理
-- **"Access denied"**：检查OAuth权限是否已授予
-
----
+# Outlook
 
+Dify's integration with Microsoft Outlook (via Microsoft Graph) for **email and calendar**: read, send and organize mail, and manage calendar events.
 
+**Version:** 1.0.3
 
+## Choose how to authorize
 
+| Mode | Whose mailbox the tools use | Use it for |
+|---|---|---|
+| **OAuth** | The one person who signed in from the Dify console. Everyone who uses the tool shares that mailbox. | A workflow or app that works on one known mailbox |
+| **Service Principal** (0.7.0) | A mailbox you name, accessed as the app itself; no user signs in | Automation on shared or service mailboxes |
+| **Each user signs in** (1.0.0) | The mailbox of whoever is chatting with the agent. Each user signs in once with their own Microsoft account. | A chat agent that many people use ("what's on my calendar today?") |
 
+All three use the same Microsoft Entra app registration (step 1 below) and can exist side by side: add several authorizations to the plugin and pick one per agent or workflow node.
+
+## Features
+
+### Email
+- **List Messages**: list messages from your Outlook inbox.
+- **Get Message**: details of an email by its ID, including attachment IDs.
+- **Download Attachment**: download an email attachment as a file (from a `message_id` and an `attachment_id`); Dify serves it over a public HTTPS URL.
+- **Send Message**: send an email through Outlook, with optional file attachments.
+- **Send Draft**: send a draft (needs a draft ID from Draft Email).
+- **Draft Email**: create a draft.
+- **List Draft Emails**: list your drafts.
+- **Add Attachment to Draft**: add a file attachment to a draft.
+- **Prioritize Email**: set the importance of an email.
+- **Flag Message**: flag or unflag a message.
+
+### Calendar
+- **List Calendars**: list your calendars.
+- **List Events**: list upcoming events, optionally from one calendar.
+- **Search Events**: find events by keyword and/or date range.
+- List Events and Search Events show each event's location and online-meeting join link (Teams, or a Zoom / Google Meet / Webex link in the invitation), so an agent can tell which are online meetings without opening each event (1.0.0).
+- **List Calendar Groups** (0.7.0): calendar groups such as *My Calendars* and *People's calendars*; calendars other people shared with you are usually in the latter.
+- **Calendar groups and shared calendars** (0.7.0): List Calendars, List Events and Search Events take an optional **Calendar Group ID**; they cover every calendar in the group and tag each event with its calendar and owner. Needs `Calendars.Read.Shared`.
+- **Get Schedule** (0.7.0): free/busy of people for a time window, by email and/or a calendar group. Works for anyone in the organization without calendar sharing; subjects only where you may see them.
+- **Create Event**: create a meeting or appointment (attendees, location, Teams online meeting).
+- **Get Event**, **Update Event**, **Delete Event**.
+
+### Account
+- **Sign Out of Outlook** (`outlook_sign_out`, 1.0.0): *Each user signs in* only. Forgets the current user's Outlook sign-in, for switching accounts. Other plugins (for example Teams) keep their own sign-in.
+
+## Step 1: Register an app in Microsoft Entra ID
+
+Every mode needs an app registration. You need an account that may register apps and grant admin consent in your tenant.
+
+1. Open the [Microsoft Entra admin center](https://entra.microsoft.com) → **App registrations** → **New registration**.
+
+   ![New registration](_assets/entra-new-registration.png)
+
+2. Enter a name (for example `Dify Outlook`) and keep **Single tenant only**. Under **Redirect URI**, choose **Web**. If you will use OAuth, enter the callback URL that Dify shows (see [OAuth](#oauth)); otherwise leave it empty and add redirect URIs later. Click **Register**.
+
+   ![Register an application](_assets/entra-register-form.png)
+
+3. On the app's **Overview**, copy the **Application (client) ID** and the **Directory (tenant) ID**.
+
+   ![Client ID and tenant ID](_assets/entra-overview-ids.png)
+
+4. Under **API permissions** → **Add a permission** → **Microsoft Graph**, add the permissions for the modes you will use:
+
+   | Permission | Type | Needed by |
+   |---|---|---|
+   | `Mail.Read`, `Mail.ReadWrite`, `Mail.Send` | Delegated | OAuth, Each user signs in |
+   | `Calendars.ReadWrite` | Delegated | OAuth, Each user signs in |
+   | `Calendars.Read.Shared` | Delegated | OAuth, Each user signs in (shared calendars, Get Schedule) |
+   | `offline_access` | Delegated | OAuth, Each user signs in (keeps users signed in) |
+   | `Mail.ReadWrite`, `Mail.Send`, `Calendars.ReadWrite` | Application | Service Principal |
+
+   The `User.Read` permission that new apps get by default can stay.
+
+5. Click **Grant admin consent for \<your organization\>** and confirm with **Yes**. Service Principal requires this. For *Each user signs in* it is strongly recommended: users then never see a consent screen, and signing in takes one click if they are already signed in to Microsoft in the browser.
+
+   ![Grant admin consent](_assets/entra-grant-consent.png)
+
+6. Under **Certificates & secrets** → **Client secrets**, click **New client secret**. Copy the **Value** right away (it is shown only once); the **Secret ID** is not the secret.
+
+   ![New client secret](_assets/entra-client-secret.png)
+
+Then set up the mode you chose.
+
+## OAuth
+
+1. In Dify, open **Plugins** → **Outlook**. Next to **Add OAuth**, click the settings icon.
+
+   ![OAuth client settings button](_assets/dify-oauth-client-button.png)
+
+2. The dialog shows the redirect URI to use: add it to the app registration (**Authentication** → **Add Redirect URI** → **Web**). Fill in **Client ID**, **Client Secret** and **Tenant ID** (leave it blank or `common` for personal or multi-tenant accounts), choose the Microsoft Cloud, and save.
+
+   ![OAuth client settings](_assets/dify-oauth-client-settings.png)
+
+3. Click **Add OAuth** and sign in with the Microsoft account whose mailbox the tools should use.
+
+> Upgrading from before 0.7.0 adds the `Calendars.Read.Shared` scope: add it to the app registration and authorize again once.
+
+## Service Principal
+
+Use this when a workflow should run as the organization rather than as a person: nobody signs in, nothing breaks when someone leaves, and the audit log shows the app.
+
+1. Give the app the **Application** permissions from step 1 and grant admin consent.
+2. Recommended: limit the app to the mailboxes it needs with an Exchange Online [RBAC for Applications](https://learn.microsoft.com/exchange/permissions-exo/application-rbac) assignment. Otherwise application permissions reach every mailbox in the tenant.
+3. In Dify, click **Add API Key**, set **Mode** to *Service Principal*, and fill in **Tenant ID** (your directory ID, not `common`), **Client ID**, **Client Secret** and **Default Mailbox** (for example `support@contoso.com`). Dify signs in and reads that inbox to check the permissions.
+4. Each tool has an optional **Mailbox** setting, set in the node and never chosen by the LLM, to use a different mailbox with the same authorization.
+
+## Each user signs in: a personal Outlook assistant
+
+Build an agent that answers "What's in my email?" and "What's on my calendar today?" for whoever is chatting with it. The first time a user needs Outlook, the agent gives them a Microsoft sign-in link. After they sign in, the tools act on their own mailbox and calendar, and they stay signed in for later conversations.
+
+### 1. Create the sign-in endpoint
+
+The plugin receives the browser's return from Microsoft at its own endpoint.
+
+1. In **Plugins** → **Outlook**, scroll to **ENDPOINTS** and click **+**.
+
+   ![Add endpoint](_assets/dify-endpoint-add.png)
+
+2. Enter a name and save. There is nothing else to fill in.
+
+   ![Endpoint name](_assets/dify-endpoint-name.png)
+
+3. Copy the endpoint URL with the copy button. It looks like `https://<your-dify-domain>/e/<id>/outlook/callback`.
+
+   ![Endpoint URL](_assets/dify-endpoint-url.png)
+
+> **The URL starts with `http://localhost`?** Your self-hosted Dify still uses the default `ENDPOINT_URL_TEMPLATE=http://localhost/e/{hook_id}`. The endpoint is served at your real domain; only the displayed URL is wrong. Either set `ENDPOINT_URL_TEMPLATE=https://<your-dify-domain>/e/{hook_id}` in `docker/.env` and restart the API (`docker compose up -d api`), or replace `http://localhost` in the copied URL with your Dify address. Microsoft accepts `http` only for `localhost`, so the URL must use `https`.
+>
+> ![Endpoint URL with localhost](_assets/dify-endpoint-url-localhost.png)
+
+### 2. Register the endpoint URL with Microsoft
+
+In the app registration, open **Authentication** → **Add Redirect URI** → **Web**, paste the endpoint URL and click **Configure**. Make sure it is the `https` URL, not `localhost`; a mismatch shows up later as error `AADSTS50011` on the Microsoft sign-in page.
+
+![Add redirect URI](_assets/entra-redirect-uri.png)
+
+### 3. Add the authorization in Dify
+
+1. In **Plugins** → **Outlook**, click **Add API Key**.
+
+   ![Add API Key](_assets/dify-add-api-key.png)
+
+2. Fill in the form:
+   - **Authorization Name**: any name, for example `Dify Outlook Agent`.
+   - **Mode**: *Each user signs in (own mailbox, for chat agents)*.
+   - **Tenant ID**: your directory (tenant) ID. It limits sign-in to accounts of your organization.
+   - **Client ID** and **Client Secret**: from step 1.
+
+   ![Authorization form, top](_assets/dify-per-user-form-top.png)
+
+   - **Default Mailbox**: leave empty; it is not used in this mode.
+   - **Sign-in Callback URL**: the endpoint URL from section 1. Dify rejects a `localhost` URL.
+   - **Microsoft Cloud**: *Global* unless your tenant is in a national cloud.
+
+   ![Authorization form, bottom](_assets/dify-per-user-form-bottom.png)
+
+   On save, Dify checks the fields and, with a specific tenant ID, that Microsoft accepts the client ID and secret. No user's mailbox is accessed, and the authorization stores no user token.
+
+### 4. Set up the agent
+
+1. Create an agent, click **Add** under **TOOLS**, and add **Outlook**. Keep the email and calendar tools you want and **Sign Out of Outlook**.
+2. In the credential menu next to Outlook, choose the authorization from section 3. If the menu shows an OAuth authorization instead, the tools act on that one shared mailbox and Sign Out of Outlook does nothing.
+
+   ![Choose the authorization](_assets/agent-credential.png)
+
+3. Use instructions like these:
+
+   ```
+   You can use the Outlook tools to access the current user's own mailbox and calendar.
+   - When the user asks about their schedule or meetings, call list_events or search_events.
+   - When the user asks about their email, call list_messages or get_message. Create a draft instead of sending unless the user clearly asks you to send.
+   - If a tool says the user needs to sign in and returns a link, give the link to the user exactly as returned. Ask them to open it, sign in with their own Microsoft account, and reply "done" when finished. After they reply, call the same tool again.
+   - Never make up emails or events. If a tool returns an error, tell the user what it says.
+   - If the user asks to sign out or switch accounts, call outlook_sign_out.
+   ```
+
+4. Publish the agent.
+
+### 5. What users see
+
+1. The first question returns a short sign-in link to the plugin's endpoint, valid for 15 minutes. Opening it redirects the browser to Microsoft's sign-in page.
+
+   ![Sign-in link](_assets/chat-sign-in-link.png)
+
+2. The user opens it and signs in with their own Microsoft account.
+
+   ![Choose an account](_assets/chat-choose-account.png)
+
+3. A page titled **Signed in** asks them to go back to the chat right away and say they are done: sign-in must be finished there within 10 minutes. It also says to continue only if they started the sign-in themselves; if someone else sent them the link, they can cancel it there.
+4. They reply "done", and the agent answers from their own mailbox. The first answer after signing in mentions the account used, so a wrong account is easy to spot. If Microsoft rejects the authorization code as expired or already used, the tool immediately returns a fresh sign-in link, valid for 15 minutes, for the agent to give the user. The user signs in again and replies right away so the agent can call the tool again.
+
+   ![Answer from the user's mailbox](_assets/chat-answer.png)
+
+5. "Sign out" forgets their sign-in; the next request asks them to sign in again.
+
+   ![Sign out](_assets/chat-sign-out.png)
+
+### How long users stay signed in
+
+The access token is renewed in the background every hour, and Microsoft's refresh token stays valid while it is used (about 90 days of inactivity), so active users normally sign in once. Plugin upgrades keep sign-ins. Users are asked to sign in again when:
+
+- **Dify sees a different user.** The plugin identifies users by Dify's user ID:
+  - In the console (debugging and preview), it is the member's account: stable.
+  - In a **public web app without login**, every browser (and private window, or cleared cookies) is a new anonymous user who signs in separately.
+  - Through the **Service API**, it is the `user` value the caller sends. Keep it the same for the same person. The caller can put any value there, so only call the API from a trusted backend that has authenticated the user.
+  - Passing `sys.user_id` in a web app URL makes the ID stable, but anyone can edit the URL and act as another user. Use it only for demos.
+- They sign out, change their password, or an administrator revokes their sessions or the app's consent.
+- Your organization's Conditional Access requires signing in again after a set time.
+- The **client secret is rotated**: tokens are encrypted with a key derived from it, so everyone signs in again.
+
+### Security notes
+
+- Tokens never reach the agent: tool results carry data, not tokens, so prompt injection cannot leak them. Each user's tokens are kept encrypted in the plugin's storage and are not written to logs.
+- One user can never use another user's sign-in; the user ID comes from Dify, not from the LLM.
+- The endpoint only holds a one-time authorization code briefly. Turning it into a token also needs the client secret and a PKCE verifier that the endpoint never sees.
+- A user could send their own sign-in link to a colleague. If the colleague signs in with it, the colleague's mailbox is connected to the sender's chat. The **Signed in** page warns about this and offers **cancel this sign-in**. Tell users to sign in only from links they asked for. An administrator can end any connection by revoking the user's sessions in Entra.
+- To disconnect everyone at once, rotate the client secret or remove the app's consent in Entra.
+
+## National clouds
+
+OAuth, Service Principal and Each user signs in have a **Microsoft Cloud** setting: Global, US Government, US Government DoD, or China (21Vianet). It switches the sign-in host and the Microsoft Graph host together. Existing authorizations keep using the global cloud.
+
+## Usage
+
+Add the Outlook tools to an agent or a workflow, fill in the inputs, and run. For calendar, a common flow is **List Calendars** → **Create Event** / **List Events**.
+
+To look at the calendars of people who shared theirs with you (for example an assistant and the executives): **List Calendar Groups** → take the ID of *People's calendars* → **Search Events** with that Calendar Group ID and a date range, or **Get Schedule** with it for free/busy.
+
+## Output variables
+
+Besides `text` and `json` (unchanged), every tool returns typed variables that later workflow nodes can pick directly, without parsing `json`. Every tool has `success` (boolean) and `error` (string, empty on success), so a workflow can branch with an IF node; list tools return an array of flat items plus `count`.
+
+| Tool | Variables (besides `success`, `error`) |
+|---|---|
+| List Messages | `messages`, `count` |
+| Get Message | `message_id`, `conversation_id`, `subject`, `from_name`, `from_address`, `to`, `cc`, `received_datetime`, `body`, `body_type`, `web_link`, `attachment_ids`, `attachment_names` |
+| Download Attachment | `file_name`, `content_type`, `size`, `downloaded` |
+| Send Message | `subject`, `to`, `attachment_count` |
+| Send Draft | `draft_id`, `subject` |
+| Draft Email | `draft_id`, `subject`, `conversation_id`, `web_link` |
+| List Draft Emails | `drafts`, `count` |
+| Add Attachment to Draft | `attachments`, `count` |
+| Prioritize Email | `message_id`, `importance` |
+| Flag Email | `message_id`, `flag_status` |
+| List Calendar Groups | `calendar_groups`, `count` |
+| List Calendars | `calendars`, `count` |
+| List Events | `events`, `count`, `errors` |
+| Search Events | `events`, `count`, `errors` |
+| Get Schedule (Free/Busy) | `schedules`, `busy_people`, `count` |
+| Create Event | `event_id`, `subject`, `start`, `end`, `time_zone`, `location`, `web_link`, `online_meeting_url` |
+| Get Event | `event_id`, `subject`, `start`, `end`, `time_zone`, `location`, `web_link`, `online_meeting_url` |
+| Update Event | `event_id`, `subject`, `start`, `end`, `time_zone`, `location`, `web_link`, `online_meeting_url` |
+| Delete Event | `event_id` |
+| Sign Out of Outlook | `signed_out` |
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `AADSTS50011: The redirect URI ... does not match` on the Microsoft page | The URL in the request is not registered on the app. Add exactly that URL under **Authentication** → **Web**. For Each user signs in, it must be the `https` endpoint URL, not `localhost`. |
+| `AADSTS7000215` / invalid client secret | Use the secret's **Value**, not its Secret ID, and check it has not expired. |
+| `OAuth credential for tool provider ... could not be refreshed` | The agent or node uses an OAuth authorization whose sign-in expired or was revoked. Authorize again, or choose another authorization. |
+| Sign Out of Outlook says the credential is shared by the workspace | The agent uses an OAuth or Service Principal authorization. Choose the *Each user signs in* authorization. |
+| Users are asked to sign in again in another browser | The web app is public, so each browser is a different anonymous Dify user. See [How long users stay signed in](#how-long-users-stay-signed-in). |
+| The endpoint URL starts with `http://localhost` | Set `ENDPOINT_URL_TEMPLATE`, see [section 1](#1-create-the-sign-in-endpoint). |
+| A Service Principal tool returns 403 for a mailbox | Admin consent is missing for the application permissions, or an Exchange RBAC for Applications scope excludes that mailbox. |
+
+## Privacy
+
+This plugin sends the inputs of the selected operation to Microsoft Graph. With *Each user signs in*, it keeps each user's tokens, encrypted, in the plugin's storage. See [PRIVACY.md](PRIVACY.md) for details.

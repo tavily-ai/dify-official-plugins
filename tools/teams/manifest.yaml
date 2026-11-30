@@ -1,0 +1,45 @@
+version: 1.0.2
+type: plugin
+author: langgenius
+name: teams
+label:
+  en_US: Microsoft Teams
+  ja_JP: Microsoft Teams
+  zh_Hans: Microsoft Teams
+  pt_BR: Microsoft Teams
+description:
+  en_US: Post and reply to Microsoft Teams channel and chat messages, create chats and online meetings, and manage Planner tasks via Microsoft Graph.
+  ja_JP: Microsoft Graph を通じて Teams のチャネルやチャットへの投稿と返信、チャットやオンライン会議の作成、Planner タスクの管理を行います。
+  zh_Hans: 通过 Microsoft Graph 在 Teams 频道和聊天中发送与回复消息、创建聊天和在线会议，并管理 Planner 任务。
+  pt_BR: Publique e responda mensagens em canais e chats do Microsoft Teams, crie chats e reuniões online e gerencie tarefas do Planner via Microsoft Graph.
+icon: icon.svg
+icon_dark: icon-dark.svg
+resource:
+  memory: 268435456
+  # endpoint + storage: only used by the "Each user signs in" credential mode (sign-in callback, per-user tokens).
+  permission:
+    tool:
+      enabled: true
+    endpoint:
+      enabled: true
+    storage:
+      enabled: true
+      size: 10485760
+plugins:
+  tools:
+    - provider/teams.yaml
+  endpoints:
+    - group/teams_signin.yaml
+meta:
+  version: 0.0.1
+  arch:
+    - amd64
+    - arm64
+  runner:
+    language: python
+    version: "3.12"
+    entrypoint: main
+  minimum_dify_version: null
+created_at: 2026-08-04T13:43:31.815689+09:00
+privacy: PRIVACY.md
+verified: false

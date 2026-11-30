@@ -10,16 +10,33 @@ description:
     zh_Hans: PaddleOCR 文档解析工具，能够提取文档中的表格、公式、印章等信息，同时保留原始版面结构
   llm: PaddleOCR document parsing tool, capable of extracting tables, formulas, seals, and other information from documents while preserving the original layout
 parameters:
+  - name: model
+    type: select
+    required: false
+    default: PP-StructureV3
+    options:
+      - label:
+          en_US: PP-StructureV3
+          zh_Hans: PP-StructureV3
+        value: PP-StructureV3
+    label:
+      en_US: Model
+      zh_Hans: 模型
+    human_description:
+      en_US: The model to use for document parsing.
+      zh_Hans: 用于文档解析的模型。
+    llm_description: The model to use for document parsing.
+    form: form
   - name: file
-    type: string
+    type: file
     required: true
     label:
       en_US: File
       zh_Hans: 文件
     human_description:
-      en_US: The URL of an image or PDF file, or the Base64-encoded result of the content of such a file.
-      zh_Hans: 图像文件或 PDF 文件的 URL，或上述类型文件内容的 Base64 编码结果。
-    llm_description: The URL of an image or PDF file, or the Base64-encoded result of the content of such a file.
+      en_US: Dify uploaded image/PDF file. For compatibility, URL or base64 string values are still accepted by the runtime.
+      zh_Hans: Dify 上传的图像或 PDF 文件。为兼容旧工作流，运行时仍接受 URL 或 Base64 字符串。
+    llm_description: Dify uploaded image/PDF file. For compatibility, URL or base64 string values are still accepted by the runtime.
     form: llm
   - name: fileType
     type: select
@@ -42,9 +59,20 @@ parameters:
       en_US: File Type
       zh_Hans: 文件类型
     human_description:
-      en_US: File type. "Auto Detect" will infer the type from URL, "PDF" for PDF files, "Image" for image files.
-      zh_Hans: 文件类型。"自动检测" 将根据 URL 推断类型，"PDF" 表示 PDF 文件，"图片" 表示图像文件。
-    llm_description: File type. "auto" will infer the type from URL, "pdf" for PDF files, "image" for image files.
+      en_US: File type. "Auto Detect" will infer the type from the uploaded file metadata when available. "PDF" is for PDF files, and "Image" is for image files.
+      zh_Hans: 文件类型。“自动检测”会在可用时根据上传文件元数据推断类型，“PDF”表示 PDF 文件，“图片”表示图像文件。
+    llm_description: File type. "auto" will infer the type from uploaded file metadata when available, "pdf" is for PDF files, and "image" is for image files.
+    form: llm
+  - name: pageRanges
+    type: string
+    required: false
+    label:
+      en_US: PDF Page Ranges
+      zh_Hans: PDF 页码范围
+    human_description:
+      en_US: Optional PDF pages to process, using expressions such as "2,4-6". Leave empty to process every page.
+      zh_Hans: 可选的 PDF 处理页码范围，例如“2,4-6”。留空则处理全部页面。
+    llm_description: Optional PDF pages to process, using expressions such as "2,4-6". Leave empty to process every page.
     form: llm
   - name: useDocOrientationClassify
     type: boolean
@@ -165,6 +193,52 @@ parameters:
       en_US: Whether to perform NMS on layout detection results.
       zh_Hans: 是否对版面检测结果进行 NMS。
     llm_description: Whether to perform NMS on layout detection results.
+    form: llm
+  - name: layoutThreshold
+    type: number
+    required: false
+    label:
+      en_US: Layout Detection Score Threshold
+      zh_Hans: 版面检测得分阈值
+    human_description:
+      en_US: Optional score threshold from 0 to 1 for filtering layout detections. Use Advanced API Options for per-class thresholds.
+      zh_Hans: 可选的版面检测过滤阈值，取值范围为 0 到 1。按类别设置阈值时请使用高级 API 参数。
+    llm_description: Optional layout detection score threshold from 0 to 1. Use extraOptions for per-class thresholds.
+    form: llm
+  - name: layoutUnclipRatio
+    type: number
+    required: false
+    label:
+      en_US: Layout Bounding Box Expansion Ratio
+      zh_Hans: 版面检测框扩张比例
+    human_description:
+      en_US: Optional positive expansion ratio for layout bounding boxes. Use Advanced API Options for directional or per-class values.
+      zh_Hans: 可选的版面检测框正数扩张比例。设置横纵向或按类别的值时请使用高级 API 参数。
+    llm_description: Optional positive expansion ratio for layout bounding boxes. Use extraOptions for arrays or per-class values.
+    form: llm
+  - name: layoutMergeBboxesMode
+    type: select
+    required: false
+    options:
+      - label:
+          en_US: Keep Larger Boxes
+          zh_Hans: 保留较大框
+        value: large
+      - label:
+          en_US: Keep Smaller Boxes
+          zh_Hans: 保留较小框
+        value: small
+      - label:
+          en_US: Keep All Boxes
+          zh_Hans: 保留全部框
+        value: union
+    label:
+      en_US: Layout Bounding Box Merge Mode
+      zh_Hans: 版面检测框合并模式
+    human_description:
+      en_US: Controls how overlapping layout boxes are filtered. Use Advanced API Options for per-class modes.
+      zh_Hans: 控制如何过滤相互重叠的版面检测框。按类别设置模式时请使用高级 API 参数。
+    llm_description: Layout bounding box merge mode. Use extraOptions for per-class modes.
     form: llm
   - name: textDetLimitSideLen
     type: number
@@ -431,6 +505,39 @@ parameters:
       zh_Hans: 是否在输出的 Markdown 文本中包含公式编号。
     llm_description: Whether to include formula numbers in the output markdown text.
     form: llm
+  - name: returnMarkdownImages
+    type: boolean
+    required: false
+    default: true
+    label:
+      en_US: Whether to Return Markdown Images
+      zh_Hans: 是否返回 Markdown 图片
+    human_description:
+      en_US: Whether to return images referenced by the generated Markdown. Disable this to reduce result size when images are not needed.
+      zh_Hans: 是否返回生成的 Markdown 所引用的图片。不需要图片时可关闭以减小结果大小。
+    llm_description: Whether to return images referenced by the generated Markdown.
+    form: llm
+  - name: outputFormats
+    type: select
+    required: false
+    default: none
+    options:
+      - label:
+          en_US: No Additional Export
+          zh_Hans: 不生成额外导出
+        value: none
+      - label:
+          en_US: DOCX
+          zh_Hans: DOCX
+        value: docx
+    label:
+      en_US: Additional Output Format
+      zh_Hans: 额外输出格式
+    human_description:
+      en_US: Optionally return the parsed document as a DOCX file in addition to Markdown and JSON.
+      zh_Hans: 除 Markdown 和 JSON 外，可选择额外返回 DOCX 文件。
+    llm_description: Optionally return the parsed document as a DOCX file in addition to Markdown and JSON.
+    form: llm
   - name: visualize
     type: boolean
     required: false
@@ -442,6 +549,17 @@ parameters:
       en_US: Whether or not to return visualization results.
       zh_Hans: 是否返回可视化结果。
     llm_description: Whether or not to return visualization results.
+    form: llm
+  - name: extraOptions
+    type: string
+    required: false
+    label:
+      en_US: Advanced API Options (JSON)
+      zh_Hans: 高级 API 参数（JSON）
+    human_description:
+      en_US: Optional JSON object merged into the official API optional payload. Values here override named options and can provide per-class layout controls. Transport-level fields are not allowed.
+      zh_Hans: 可选 JSON 对象，将合并到官方 API 的 optional payload 中。同名值会覆盖具名参数，并可提供按类别的版面控制。不允许包含传输层字段。
+    llm_description: Optional JSON object of advanced PaddleOCR API options. Values override named options. Do not include transport-level fields.
     form: llm
 output_schema:
     type: object

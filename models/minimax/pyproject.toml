@@ -5,11 +5,19 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 
-# uv pip compile pyproject.toml -o ./requirements.txt
+# Managed with uv; refresh the lockfile with `uv lock`.
 dependencies = [
-    "dify_plugin<0.6.0,>=0.5.0",
+    "anthropic>=1.4.0",
+    # 0.10.0 introduces get_current_session(), required to resolve the
+    # current Dify app_id for MiniMax request metadata.
+    "dify_plugin>=0.10.2",
+    "pydantic>=2.13.5",
+    "requests>=2.34.2",
 ]
 
 # uv run black . -C -l 100 && uv run ruff check --fix
 [dependency-groups]
-dev = []
+dev = [
+    "pytest>=9.1.1",
+    "pyyaml>=6.0.3",
+]

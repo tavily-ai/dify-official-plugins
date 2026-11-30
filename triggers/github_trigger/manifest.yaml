@@ -5,6 +5,7 @@ description:
   ja_JP: GitHub は、オンラインのソフトウェアソースコードホスティングサービスです。
   zh_Hans: GitHub是一个在线软件源代码托管服务平台。
 icon: icon.svg
+icon_dark: icon-dark.svg
 label:
   en_US: GitHub
   ja_JP: GitHub
@@ -26,12 +27,10 @@ plugins:
 resource:
   memory: 1048576
   permission:
-    model:
+    storage:
       enabled: true
-      llm: true
-    tool:
-      enabled: true
+      size: 1048576
 tags:
 - utilities
 type: plugin
-version: 1.4.2
+version: 1.5.2

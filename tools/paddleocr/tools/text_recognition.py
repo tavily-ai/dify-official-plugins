@@ -3,57 +3,97 @@ from typing import Any
 
 from dify_plugin import Tool
 from dify_plugin.entities.tool import ToolInvokeMessage
+from tools.utils import (
+    DEFAULT_OCR_MODEL,
+    build_optional_payload,
+    call_paddleocr_api,
+    cleanup_temp_file,
+    get_api_client_config,
+    normalize_file_input,
+)
 
-from tools.utils import convert_file_type, make_paddleocr_api_request
+
+def build_ocr_options(params: dict[str, Any]) -> dict[str, Any]:
+    """Build the camelCase optional payload expected by the HTTP API."""
+    return build_optional_payload(params)
 
 
 class TextRecognitionTool(Tool):
     def _invoke(self, tool_parameters: dict[str, Any]) -> Generator[ToolInvokeMessage]:
         """Invoke the PaddleOCR API to recognize the text in the image."""
-        if "aistudio_access_token" not in self.runtime.credentials:
+        access_token = self.runtime.credentials.get("aistudio_access_token")
+        if not isinstance(access_token, str) or not access_token.strip():
             raise RuntimeError(
-                "The AI Studio access token is not configured or invalid. Please provide it in the plugin settings."
+                "The AI Studio access token is not configured or invalid. "
+                "Please provide it in the plugin settings."
             )
-        access_token = self.runtime.credentials["aistudio_access_token"]
 
-        if "text_recognition_api_url" not in self.runtime.credentials:
-            raise RuntimeError(
-                "The text recognition API URL is not configured or invalid. Please provide it in the plugin settings."
+        # Get base_url (optional, uses default if not provided)
+        base_url = self.runtime.credentials.get("base_url")
+
+        # Normalize file input - returns (input_value, is_temp_file, file_type_code)
+        file_input, is_temp_file, _file_type_code = normalize_file_input(
+            tool_parameters.get("file"), tool_parameters.get("fileType")
+        )
+
+        try:
+            # Build OCR options from parameters
+            options = build_ocr_options(tool_parameters)
+
+            # Get API client config
+            client_config = get_api_client_config(access_token, base_url=base_url)
+
+            # Get model selection
+            model = tool_parameters.get("model") or DEFAULT_OCR_MODEL
+            page_ranges = tool_parameters.get("pageRanges")
+
+            # Call API
+            if file_input.startswith(("http://", "https://")):
+                result = call_paddleocr_api(
+                    model=model,
+                    file_url=file_input,
+                    file_path=None,
+                    options=options,
+                    client_config=client_config,
+                    is_document_parsing=False,
+                    page_ranges=page_ranges,
+                )
+            else:
+                result = call_paddleocr_api(
+                    model=model,
+                    file_url=None,
+                    file_path=file_input,
+                    options=options,
+                    client_config=client_config,
+                    is_document_parsing=False,
+                    page_ranges=page_ranges,
+                )
+
+            # Extract text for output
+            all_text = []
+            for page in result["pages"]:
+                pruned = page["pruned_result"]
+                if pruned and "rec_texts" in pruned:
+                    text_list = pruned["rec_texts"]
+                    if text_list is not None:
+                        all_text.append("\n".join(text_list))
+
+            yield self.create_text_message("\n\n".join(all_text))
+
+            # Return raw result as JSON
+            yield self.create_json_message(
+                {
+                    "job_id": result["job_id"],
+                    "pages": [
+                        {
+                            "pruned_result": page["pruned_result"],
+                            "ocr_image_url": page["ocr_image_url"],
+                        }
+                        for page in result["pages"]
+                    ],
+                }
             )
-        api_url = self.runtime.credentials["text_recognition_api_url"]
 
-        if "file" not in tool_parameters:
-            raise RuntimeError("File is not provided.")
-
-        params: dict[str, Any] = {}
-        params["file"] = tool_parameters["file"]
-        for optional_param_name in [
-            "fileType",
-            "useDocOrientationClassify",
-            "useDocUnwarping",
-            "useTextlineOrientation",
-            "textDetLimitSideLen",
-            "textDetLimitType",
-            "textDetThresh",
-            "textDetBoxThresh",
-            "textDetUnclipRatio",
-            "textRecScoreThresh",
-            "returnWordBox",
-            "visualize",
-        ]:
-            if optional_param_name in tool_parameters:
-                params[optional_param_name] = tool_parameters[optional_param_name]
-
-        # Convert fileType parameter
-        if "fileType" in params:
-            params["fileType"] = convert_file_type(params["fileType"])
-
-        result = make_paddleocr_api_request(api_url, params, access_token)
-
-        all_text = []
-        for item in result.get("result", {}).get("ocrResults", []):
-            text_list = item.get("prunedResult", {}).get("rec_texts")
-            if text_list is not None:
-                all_text.append("\n".join(text_list))
-        yield self.create_text_message("\n\n".join(all_text))
-        yield self.create_json_message(result)
+        finally:
+            # Clean up temporary file if created
+            cleanup_temp_file(file_input, is_temp_file)

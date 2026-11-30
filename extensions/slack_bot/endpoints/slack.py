@@ -56,7 +56,6 @@ class SlackEndpoint(Endpoint):
                                     "text": formatted_answer
                                 }
                             }]
-                            
                             result = client.chat_postMessage(
                                 channel=channel,
                                 text=formatted_answer,  # Fallback text
@@ -65,7 +64,7 @@ class SlackEndpoint(Endpoint):
                             )
                             return Response(
                                 status=200,
-                                response=json.dumps(result),
+                                response=json.dumps(result.data),
                                 content_type="application/json"
                             )
                         except SlackApiError as e:
